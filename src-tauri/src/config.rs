@@ -19,10 +19,12 @@ impl Default for SourceMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
 pub enum SchedulePeriod {
+    #[serde(rename = "daily")]
     Daily,
+    #[serde(rename = "every_3_days")]
     Every3Days,
+    #[serde(rename = "weekly")]
     Weekly,
 }
 
