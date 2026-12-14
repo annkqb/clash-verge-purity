@@ -1,0 +1,38 @@
+# Secrets & Local Configs (NEVER commit)
+config.yaml
+*.local.yaml
+*_checked.yaml
+*.lcf
+*.p12
+*.pem
+*.key
+.env
+.env.*
+exports/
+logs/
+*.log
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Node / Frontend / Tauri / Rust
+node_modules/
+dist/
+build/
+target/
+src-tauri/target/
+*.dmg
+*.exe
+*.msi
+*.app/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
