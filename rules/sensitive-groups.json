@@ -1,0 +1,217 @@
+{
+  "version": "2026-12-15",
+  "source": "Loon 通用底座公开分流规则（仅公开规则与公开规则集 URL）",
+  "groups": [
+    {
+      "id": "OpenAI",
+      "name": "OpenAI",
+      "category": "AI",
+      "inline_rules": [
+        "DOMAIN,openai-api.arkoselabs.com",
+        "DOMAIN-SUFFIX,openai.azure.com",
+        "DOMAIN-SUFFIX,openaiapi-site.azureedge.net",
+        "DOMAIN-SUFFIX,openaicom.imgix.net",
+        "AND,((DOMAIN-KEYWORD,chatgpt-async-webps),(DOMAIN-SUFFIX,webpubsub.azure.com))",
+        "DOMAIN,www.browser-intake-datadoghq.com",
+        "DOMAIN,cdn.workos.com",
+        "DOMAIN,forwarder.workos.com",
+        "DOMAIN,frontend-apps-multi-region.workos.com",
+        "DOMAIN,images.workoscdn.com",
+        "DOMAIN,setup.workos.com",
+        "DOMAIN,rum.browser-intake-datadoghq.com"
+      ],
+      "remote_rules": [
+        "https://raw.githubusercontent.com/hoobnn/fly-rule/release/metacubex/geosite/surge/openai.conf",
+        "https://raw.githubusercontent.com/Ysan-one/shadowrocket-config/main/rules/ChatGPT-Voice.list"
+      ]
+    },
+    {
+      "id": "Claude",
+      "name": "Claude",
+      "category": "AI",
+      "inline_rules": [],
+      "remote_rules": [
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/classical/anthropic.list"
+      ]
+    },
+    {
+      "id": "Gemini",
+      "name": "Gemini",
+      "category": "AI",
+      "inline_rules": [
+        "DOMAIN,signaler-pa.clients6.google.com",
+        "DOMAIN,waa-pa.clients6.google.com",
+        "DOMAIN,daily-cloudcode-pa.sandbox.googleapis.com",
+        "DOMAIN-SUFFIX,stitch.google.com"
+      ],
+      "remote_rules": [
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/classical/google-gemini.list"
+      ]
+    },
+    {
+      "id": "Grok",
+      "name": "Grok · Cursor",
+      "category": "AI",
+      "inline_rules": [
+        "DOMAIN-SUFFIX,grok-sandbox.com",
+        "DOMAIN-SUFFIX,groksupport.com",
+        "DOMAIN-SUFFIX,groktpcontent.com",
+        "DOMAIN-SUFFIX,grokusercontent.com"
+      ],
+      "remote_rules": [
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/classical/xai.list",
+        "https://surge.bojin.co/geosite/cursor"
+      ]
+    },
+    {
+      "id": "Cue",
+      "name": "Cue · Manus",
+      "category": "AI",
+      "inline_rules": [
+        "DOMAIN-SUFFIX,cue.im"
+      ],
+      "remote_rules": [
+        "https://surge.bojin.co/geosite/manus"
+      ]
+    },
+    {
+      "id": "Muse",
+      "name": "Muse · Meta AI",
+      "category": "AI",
+      "inline_rules": [
+        "DOMAIN-SUFFIX,museagent.com",
+        "DOMAIN,meta-ai-realtime.facebook.com",
+        "DOMAIN,edge-metaclaw-http.c10r.facebook.com",
+        "DOMAIN,node.hatch.one"
+      ],
+      "remote_rules": [
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/classical/meta-ai.list"
+      ]
+    },
+    {
+      "id": "Twitter",
+      "name": "Twitter / X",
+      "category": "社媒与视频",
+      "inline_rules": [],
+      "remote_rules": [
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/classical/twitter.list"
+      ]
+    },
+    {
+      "id": "Facebook",
+      "name": "Facebook",
+      "category": "社媒与视频",
+      "inline_rules": [],
+      "remote_rules": [
+        "https://raw.githubusercontent.com/Repcz/Tool/X/Loon/Rules/Facebook.list"
+      ]
+    },
+    {
+      "id": "Instagram",
+      "name": "Instagram",
+      "category": "社媒与视频",
+      "inline_rules": [
+        "DOMAIN-SUFFIX,instagr.am"
+      ],
+      "remote_rules": [
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/classical/instagram.list"
+      ]
+    },
+    {
+      "id": "TikTok",
+      "name": "TikTok",
+      "category": "社媒与视频",
+      "inline_rules": [],
+      "remote_rules": [
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/classical/tiktok.list"
+      ]
+    },
+    {
+      "id": "Reddit",
+      "name": "Reddit",
+      "category": "社媒与视频",
+      "inline_rules": [],
+      "remote_rules": [
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/classical/reddit.list"
+      ]
+    },
+    {
+      "id": "YouTube",
+      "name": "YouTube",
+      "category": "社媒与视频",
+      "inline_rules": [
+        "AND,((DOMAIN,youtubei-att.googleapis.com),(PROTOCOL,TCP))"
+      ],
+      "remote_rules": [
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/classical/youtube.list"
+      ]
+    },
+    {
+      "id": "PayPal",
+      "name": "PayPal",
+      "category": "支付与账号",
+      "inline_rules": [],
+      "remote_rules": [
+        "https://raw.githubusercontent.com/Repcz/Tool/X/Loon/Rules/PayPal.list"
+      ]
+    },
+    {
+      "id": "Google",
+      "name": "Google",
+      "category": "支付与账号",
+      "inline_rules": [
+        "DOMAIN,destinationurl.com",
+        "DOMAIN,pxcc.com",
+        "DOMAIN,www.dartsearch-cn.net",
+        "DOMAIN,www.gongyichuangyi.net",
+        "DOMAIN,www.googleapis-cn.com",
+        "DOMAIN,www.googleapps-cn.com",
+        "DOMAIN,www.googleflights-cn.net",
+        "DOMAIN,www.gstatic-cn.com",
+        "DOMAIN,www.qiao-cn.com"
+      ],
+      "remote_rules": [
+        "https://raw.githubusercontent.com/hoobnn/fly-rule/release/metacubex/geosite/surge/google.conf"
+      ]
+    },
+    {
+      "id": "Microsoft",
+      "name": "Microsoft · OneDrive",
+      "category": "支付与账号",
+      "inline_rules": [],
+      "remote_rules": [
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/classical/onedrive.list",
+        "https://raw.githubusercontent.com/Repcz/Tool/X/Loon/Rules/Microsoft.list"
+      ]
+    },
+    {
+      "id": "Apple",
+      "name": "Apple",
+      "category": "支付与账号",
+      "inline_rules": [],
+      "remote_rules": [
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/classical/apple-intelligence.list",
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/classical/apple.list",
+        "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Loon/Apple/Apple.list"
+      ]
+    },
+    {
+      "id": "Steam",
+      "name": "Steam",
+      "category": "支付与账号",
+      "inline_rules": [],
+      "remote_rules": [
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/classical/steam.list"
+      ]
+    },
+    {
+      "id": "GOG",
+      "name": "GOG",
+      "category": "支付与账号",
+      "inline_rules": [],
+      "remote_rules": [
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/classical/gog.list"
+      ]
+    }
+  ]
+}
