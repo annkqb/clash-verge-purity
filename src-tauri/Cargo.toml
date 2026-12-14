@@ -1,0 +1,28 @@
+[package]
+name = "clash-verge-purity"
+version = "0.1.0"
+description = "Automatic IP purity checker and Clash Verge Rev synchronizer"
+authors = ["annkqb"]
+license = "GPL-3.0"
+edition = "2021"
+
+[lib]
+name = "clash_verge_purity_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-notification = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+regex = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+anyhow = "1"
+urlencoding = "2"
