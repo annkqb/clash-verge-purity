@@ -52,24 +52,23 @@ interface ProgressEvent {
   stage: string;
 }
 
-const TIME_PRESETS = [
-  "00:00",
-  "02:00",
-  "03:00",
-  "03:50",
-  "05:00",
-  "08:00",
-  "12:00",
-  "18:00",
-  "22:00",
-  "23:30",
-];
-
 function formatDuration(secs: number): string {
   if (secs < 60) return `${secs} 秒`;
   const m = Math.floor(secs / 60);
   const s = secs % 60;
   return s > 0 ? `${m} 分 ${s} 秒` : `${m} 分钟`;
+}
+
+/** 自动格式化 HH:mm：连续输入数字如 0530 自动变为 05:30，退格可顺畅删改 */
+function formatTimeInput(raw: string, prev: string): string {
+  const digits = raw.replace(/\D/g, "").slice(0, 4);
+  if (digits.length === 0) return "";
+  if (digits.length <= 2) {
+    // 如果用户刚从 "05:" 退格成 "05"，保持 "05" 不强行加冒号
+    if (prev.length > raw.length) return digits;
+    return digits;
+  }
+  return `${digits.slice(0, 2)}:${digits.slice(2)}`;
 }
 
 export default function App() {
@@ -83,10 +82,8 @@ export default function App() {
   const [toast, setToast] = useState<{ text: string; kind: "info" | "ok" | "err" } | null>(null);
   const [pendingRestart, setPendingRestart] = useState(false);
 
-  // 可输入 + 可下拉选择的时间控件状态
-  const [timeInput, setTimeInput] = useState("03:50");
-  const [timeOpen, setTimeOpen] = useState(false);
-  const timeBoxRef = useRef<HTMLDivElement>(null);
+  // 纯直接输入 HH:mm（自动插入冒号，无预设下拉栏）
+  const [timeInput, setTimeInput] = useState("04:00");
 
   // 18 组敏感服务多选下拉栏状态
   const [groupsOpen, setGroupsOpen] = useState(false);
@@ -135,12 +132,9 @@ export default function App() {
     };
   }, [refreshStatus, showToast]);
 
-  // 点击外部自动收起时间/敏感服务下拉栏
+  // 点击外部自动收起敏感服务下拉栏
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
-      if (timeBoxRef.current && !timeBoxRef.current.contains(e.target as Node)) {
-        setTimeOpen(false);
-      }
       if (groupsBoxRef.current && !groupsBoxRef.current.contains(e.target as Node)) {
         setGroupsOpen(false);
       }
@@ -252,13 +246,17 @@ export default function App() {
 
   const commitTime = async (val: string) => {
     if (!settings) return;
-    const trimmed = val.trim();
-    if (!/^\d{1,2}:\d{2}$/.test(trimmed)) {
-      showToast("时间格式应为 HH:MM（例如 03:50）", "err");
+    const digits = val.replace(/\D/g, "");
+    let formatted = val.trim();
+    if (digits.length === 4) {
+      formatted = `${digits.slice(0, 2)}:${digits.slice(2)}`;
+    }
+    if (!/^\d{1,2}:\d{2}$/.test(formatted)) {
+      showToast("请输入 4 位时间，例如 0530（将自动转为 05:30）", "err");
       setTimeInput(settings.schedule_time);
       return;
     }
-    const [h, m] = trimmed.split(":").map(Number);
+    const [h, m] = formatted.split(":").map(Number);
     if (h > 23 || m > 59) {
       showToast("时间需在 00:00 至 23:59 之间", "err");
       setTimeInput(settings.schedule_time);
@@ -266,7 +264,29 @@ export default function App() {
     }
     const normalized = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
     setTimeInput(normalized);
-    await persistSettings({ ...settings, schedule_time: normalized });
+    if (normalized !== settings.schedule_time) {
+      await persistSettings({ ...settings, schedule_time: normalized });
+    }
+  };
+
+  const handleTimeChange = (raw: string) => {
+    const formatted = formatTimeInput(raw, timeInput);
+    setTimeInput(formatted);
+    if (/^\d{2}:\d{2}$/.test(formatted)) {
+      const [h, m] = formatted.split(":").map(Number);
+      if (h <= 23 && m <= 59) {
+        void commitTime(formatted);
+      }
+    }
+  };
+
+  const handleTestNotification = async () => {
+    try {
+      const msg = await invoke<string>("test_notification");
+      showToast(msg, "ok");
+    } catch (e) {
+      showToast(String(e), "err");
+    }
   };
 
   const toggleGroup = async (id: string) => {
@@ -501,56 +521,28 @@ export default function App() {
                 <option value="weekly">每一周</option>
               </select>
 
-              {/* 可直接输入 + 可下拉选择的时间控件 */}
-              <div className="combobox" ref={timeBoxRef}>
-                <input
-                  className="text-input time-input"
-                  type="text"
-                  value={timeInput}
-                  disabled={checking}
-                  placeholder="HH:MM"
-                  onFocus={() => setTimeOpen(true)}
-                  onChange={(e) => setTimeInput(e.target.value)}
-                  onBlur={() => void commitTime(timeInput)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      setTimeOpen(false);
-                      void commitTime(timeInput);
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  className="combo-arrow"
-                  disabled={checking}
-                  onClick={() => setTimeOpen((v) => !v)}
-                >
-                  ▾
-                </button>
-                {timeOpen && (
-                  <div className="dropdown-menu time-menu">
-                    {TIME_PRESETS.map((t) => (
-                      <button
-                        type="button"
-                        key={t}
-                        className={`dropdown-item ${t === settings.schedule_time ? "active" : ""}`}
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          setTimeOpen(false);
-                          void commitTime(t);
-                        }}
-                      >
-                        {t}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
+              {/* 纯直接输入 HH:mm（输入 0530 自动变为 05:30，无多余下拉栏） */}
+              <input
+                className="text-input time-input"
+                type="text"
+                inputMode="numeric"
+                maxLength={5}
+                value={timeInput}
+                disabled={checking}
+                placeholder="HH:mm"
+                onChange={(e) => handleTimeChange(e.target.value)}
+                onBlur={() => void commitTime(timeInput)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    void commitTime(timeInput);
+                  }
+                }}
+              />
 
               <button
                 type="button"
                 className="link-btn"
-                onClick={() => void invoke("test_notification")}
+                onClick={() => void handleTestNotification()}
               >
                 测试通知
               </button>

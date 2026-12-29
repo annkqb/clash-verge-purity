@@ -1,16 +1,37 @@
-use std::process::Command;
+use tauri::AppHandle;
+use tauri_plugin_notification::NotificationExt;
 
-/// 跨平台系统原生通知（同时支持 GUI 模式与 --scheduled 无头静默模式）
+use crate::config::append_log;
+
+/// GUI 模式使用 Tauri 原生通知（归属 Clash Verge Purity 本身，不再走 macOS 脚本编辑器）
+pub fn send_app_notification(app: &AppHandle, title: &str, body: &str) -> Result<(), String> {
+    match app.notification().builder().title(title).body(body).show() {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            append_log(&format!("Tauri 原生通知发送失败，尝试系统兜底: {e}"));
+            send_system_notification(title, body);
+            Err(e.to_string())
+        }
+    }
+}
+
+/// 无头定时模式（--scheduled）或兜底使用的原生系统通知（macOS 直接绑定本应用 Bundle ID）
 pub fn send_system_notification(title: &str, body: &str) {
     #[cfg(target_os = "macos")]
     {
-        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "display notification \"{}\" with title \"{}\"",
-            esc(body),
-            esc(title)
-        );
-        let _ = Command::new("osascript").args(["-e", &script]).status();
+        let _ = mac_notification_sys::set_application("io.github.annkqb.clash-verge-purity");
+        if let Err(e) = mac_notification_sys::send_notification(title, None, body, None) {
+            append_log(&format!("macOS 通知发送失败，尝试 osascript 兜底: {e}"));
+            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!(
+                "display notification \"{}\" with title \"{}\"",
+                esc(body),
+                esc(title)
+            );
+            let _ = std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .status();
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -27,7 +48,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($template);
             esc(title),
             esc(body)
         );
-        let _ = Command::new("powershell")
+        let _ = std::process::Command::new("powershell")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
             .status();
     }

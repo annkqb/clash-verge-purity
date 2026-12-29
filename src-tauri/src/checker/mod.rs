@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 use crate::checker::format::{format_node_tag, strip_tag, ReportBucket};
 use crate::config::{append_log, save_last_report, AppSettings, LastReport, RunLockGuard, SourceMode};
 use crate::mihomo::{pick_free_local_port, MihomoClient};
-use crate::notify::send_system_notification;
 use crate::sensitive;
 use crate::verge::{
     build_isolated_test_yaml, discover_context, update_runtime_yaml, write_extend_script,
@@ -130,19 +129,28 @@ where
         ctx.profile_name, total, settings.source, settings.block_sensitive
     ));
 
-    // 若启用敏感服务禁网，先通过本机 Clash 代理缓存/展开为纯内联 REJECT 规则（零 SAFE_PATHS 风险）
+    // 若启用敏感服务禁网，先通过本机 Clash 代理并发拉取/缓存规则（冷启动 3-5 秒，支持实时进度与立即中断）
     let inline_reject_rules = if settings.block_sensitive && !settings.blocked_groups.is_empty() {
-        on_progress(ProgressEvent {
-            done: 0,
-            total,
-            current_node: "正在准备敏感服务防风控规则缓存...".to_string(),
-            last_tag: String::new(),
-            stage: "preparing".to_string(),
-        });
         let main_proxy = format!("http://127.0.0.1:{}", ctx.mixed_port);
-        let rules =
-            sensitive::resolve_inline_reject_rules(&settings.blocked_groups, Some(&main_proxy))
-                .await;
+        let rules = sensitive::resolve_inline_reject_rules(
+            &settings.blocked_groups,
+            Some(&main_proxy),
+            Arc::clone(&cancel_flag),
+            |done_r, total_r| {
+                on_progress(ProgressEvent {
+                    done: 0,
+                    total,
+                    current_node: format!("正在并发缓存防风控规则 ({done_r}/{total_r})..."),
+                    last_tag: String::new(),
+                    stage: "preparing".to_string(),
+                });
+            },
+        )
+        .await;
+        if cancel_flag.load(Ordering::Relaxed) {
+            append_log("在缓存敏感服务规则阶段被手动取消，未改动 Clash 配置");
+            return Err(anyhow!("已取消检测"));
+        }
         append_log(&format!("已加载 {} 条内联敏感服务 REJECT 规则", rules.len()));
         rules
     } else {
@@ -274,7 +282,6 @@ where
     if tested > 0 {
         let _ = save_last_report(&report);
         append_log(&format!("检测完成: {}", report.notification_body()));
-        send_system_notification(&report.notification_title(), &report.notification_body());
     }
 
     Ok(report)

@@ -329,27 +329,11 @@ body {
   border-color: var(--primary);
 }
 
-.combobox {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-}
-
 .time-input {
-  width: 88px;
-  padding-right: 24px;
+  width: 72px;
+  text-align: center;
   font-variant-numeric: tabular-nums;
-}
-
-.combo-arrow {
-  position: absolute;
-  right: 4px;
-  background: transparent;
-  border: none;
-  color: var(--muted);
-  cursor: pointer;
-  padding: 2px 4px;
-  font-size: 12px;
+  letter-spacing: 0.5px;
 }
 
 .dropdown-menu {

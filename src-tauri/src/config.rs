@@ -60,7 +60,7 @@ impl Default for AppSettings {
             source: SourceMode::Ippure,
             schedule_enabled: false,
             schedule_period: SchedulePeriod::Every3Days,
-            schedule_time: "03:50".to_string(),
+            schedule_time: "04:00".to_string(),
             block_sensitive: false,
             blocked_groups: sensitive::all_group_ids(),
         }

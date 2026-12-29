@@ -17,7 +17,7 @@ use crate::config::{
     app_data_dir, append_log, load_last_report, load_settings, save_settings, AppSettings,
     LastReport,
 };
-use crate::notify::send_system_notification;
+use crate::notify::{send_app_notification, send_system_notification};
 use crate::scheduler::sync_system_schedule;
 use crate::sensitive::SensitiveGroup;
 use crate::verge::{
@@ -107,10 +107,22 @@ async fn start_check(
     .await;
 
     state.is_running.store(false, Ordering::SeqCst);
-    result.map_err(|e| {
-        append_log(&format!("检测异常: {e}"));
-        e.to_string()
-    })
+    match result {
+        Ok(report) => {
+            if report.total > 0 {
+                let _ = send_app_notification(
+                    &app,
+                    &report.notification_title(),
+                    &report.notification_body(),
+                );
+            }
+            Ok(report)
+        }
+        Err(e) => {
+            append_log(&format!("检测异常: {e}"));
+            Err(e.to_string())
+        }
+    }
 }
 
 #[tauri::command]
@@ -128,13 +140,14 @@ async fn clear_tags(state: State<'_, RunnerState>) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn test_notification() -> Result<(), String> {
+fn test_notification(app: AppHandle) -> Result<String, String> {
     let now = chrono::Local::now().format("%H:%M").to_string();
-    send_system_notification(
-        &format!("{now} Clash 已检测 IP 纯净度"),
-        "这是一条测试通知，说明系统通知栏简报工作正常。",
-    );
-    Ok(())
+    let title = format!("{now} Clash 已检测 IP 纯净度");
+    let body = "测试通知：系统通知栏简报已就绪。";
+    send_app_notification(&app, &title, body).map_err(|e| {
+        format!("通知发送失败({e})，请到「系统设置 → 通知 → Clash Verge Purity」开启允许通知")
+    })?;
+    Ok("已发送系统通知（若未弹窗，请检查系统设置 → 通知 → Clash Verge Purity）".to_string())
 }
 
 #[tauri::command]
@@ -195,6 +208,12 @@ pub fn run_scheduled_cli() {
         .await
         {
             Ok(report) => {
+                if report.total > 0 {
+                    send_system_notification(
+                        &report.notification_title(),
+                        &report.notification_body(),
+                    );
+                }
                 println!(
                     "[Clash Verge Purity] 定时检测完成: {}",
                     report.notification_body()
