@@ -13,9 +13,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::checker::format::{format_node_tag, strip_tag, ReportBucket};
-use crate::config::{save_last_report, AppSettings, LastReport, SourceMode};
+use crate::config::{append_log, save_last_report, AppSettings, LastReport, RunLockGuard, SourceMode};
 use crate::mihomo::{pick_free_local_port, MihomoClient};
 use crate::notify::send_system_notification;
+use crate::sensitive;
 use crate::verge::{
     build_isolated_test_yaml, discover_context, update_runtime_yaml, write_extend_script,
     TEST_GROUP_NAME,
@@ -58,6 +59,7 @@ async fn restore_selections(
 
 /// 一键清除当前订阅的所有纯净度标签并热重载 Clash Verge Rev
 pub async fn clear_all_tags() -> Result<String> {
+    let _lock = RunLockGuard::acquire()?;
     let ctx = discover_context()?;
     let client = MihomoClient::new(&ctx.api_url, &ctx.secret)?;
     let (prev_mode, prev_selections) = client.snapshot_selections().await?;
@@ -69,6 +71,7 @@ pub async fn clear_all_tags() -> Result<String> {
     tokio::time::sleep(Duration::from_millis(400)).await;
     restore_selections(&client, &prev_mode, &prev_selections, &rename_map).await;
 
+    append_log(&format!("已清除 {} 的全部纯净度标签", ctx.profile_name));
     Ok(format!("已恢复 {} 的原始节点名称", ctx.profile_name))
 }
 
@@ -81,6 +84,7 @@ pub async fn run_full_check<F>(
 where
     F: FnMut(ProgressEvent),
 {
+    let _lock = RunLockGuard::acquire()?;
     let started = Instant::now();
     let ctx = discover_context()?;
     let client = MihomoClient::new(&ctx.api_url, &ctx.secret)?;
@@ -121,6 +125,30 @@ where
     }
 
     let total = targets.len();
+    append_log(&format!(
+        "开始检测: 订阅={}, 节点={}, 模式={:?}, 敏感禁网={}",
+        ctx.profile_name, total, settings.source, settings.block_sensitive
+    ));
+
+    // 若启用敏感服务禁网，先通过本机 Clash 代理缓存/展开为纯内联 REJECT 规则（零 SAFE_PATHS 风险）
+    let inline_reject_rules = if settings.block_sensitive && !settings.blocked_groups.is_empty() {
+        on_progress(ProgressEvent {
+            done: 0,
+            total,
+            current_node: "正在准备敏感服务防风控规则缓存...".to_string(),
+            last_tag: String::new(),
+            stage: "preparing".to_string(),
+        });
+        let main_proxy = format!("http://127.0.0.1:{}", ctx.mixed_port);
+        let rules =
+            sensitive::resolve_inline_reject_rules(&settings.blocked_groups, Some(&main_proxy))
+                .await;
+        append_log(&format!("已加载 {} 条内联敏感服务 REJECT 规则", rules.len()));
+        rules
+    } else {
+        Vec::new()
+    };
+
     let live_node_list: Vec<String> = targets.iter().map(|(_, live)| live.clone()).collect();
     let temp_port = pick_free_local_port()?;
     let proxy_url = format!("http://127.0.0.1:{temp_port}");
@@ -133,17 +161,16 @@ where
         stage: "preparing".to_string(),
     });
 
-    // 加载隔离测试配置（保持 rule 模式、挂载独立端口 listener，可选注入 18 组敏感服务 REJECT）
+    // 加载隔离测试配置（保持 rule 模式、挂载独立端口 listener，可选注入内联 REJECT 规则）
     let isolated_yaml = build_isolated_test_yaml(
         &original_runtime_text,
         &live_node_list,
         temp_port,
-        settings.block_sensitive,
-        &settings.blocked_groups,
+        &inline_reject_rules,
     )?;
 
     client.reload_payload(&isolated_yaml).await?;
-    if settings.block_sensitive && !settings.blocked_groups.is_empty() {
+    if !inline_reject_rules.is_empty() {
         let _ = client.close_all_connections().await;
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -158,6 +185,7 @@ where
 
     for (idx, (base_name, live_name)) in targets.iter().enumerate() {
         if cancel_flag.load(Ordering::Relaxed) {
+            append_log(&format!("检测在 {idx}/{total} 处被中断，开始还原配置"));
             break;
         }
 
@@ -224,7 +252,6 @@ where
         tokio::time::sleep(Duration::from_millis(450)).await;
         restore_selections(&client, &prev_mode, &prev_selections, &rename_map).await;
     } else {
-        // 未测任何节点，直接还原原始配置
         let _ = client.reload_payload(&original_runtime_text).await;
         tokio::time::sleep(Duration::from_millis(400)).await;
         restore_selections(&client, &prev_mode, &prev_selections, &identity_map).await;
@@ -246,6 +273,7 @@ where
 
     if tested > 0 {
         let _ = save_last_report(&report);
+        append_log(&format!("检测完成: {}", report.notification_body()));
         send_system_notification(&report.notification_title(), &report.notification_body());
     }
 
@@ -318,5 +346,73 @@ mod tests {
             strip_tag("🇭🇰 香港 14 家宽【Ping0 10%｜IPPure 4%】"),
             "🇭🇰 香港 14 家宽"
         );
+    }
+
+    /// 真机抽样冒烟测试（默认忽略，手动用 `cargo test smoke_live -- --ignored --nocapture` 执行）
+    /// 验证：独立测速端口隔离 + rule 模式不切全局 + IPPure / Ping0 真实请求，测完无痕还原不改现有标签
+    #[tokio::test]
+    #[ignore]
+    async fn smoke_live_isolated_listener() {
+        use crate::mihomo::{pick_free_local_port, MihomoClient};
+        use crate::verge::{build_isolated_test_yaml, discover_context, TEST_GROUP_NAME};
+
+        let ctx = discover_context().expect("Clash Verge Rev context");
+        let client = MihomoClient::new(&ctx.api_url, &ctx.secret).expect("client");
+        let (prev_mode, prev_sel) = client.snapshot_selections().await.expect("snapshot");
+        let orig_yaml = std::fs::read_to_string(&ctx.runtime_yaml).expect("read runtime yaml");
+
+        let live_proxies = client.get_proxies().await.expect("proxies");
+        let sample_nodes: Vec<String> = live_proxies
+            .iter()
+            .filter(|(_, v)| {
+                !matches!(
+                    v.get("type").and_then(|t| t.as_str()),
+                    Some("Selector" | "URLTest" | "Fallback" | "LoadBalance" | "Direct" | "Reject" | "Compatible" | "Pass" | "RejectDrop")
+                )
+            })
+            .map(|(k, _)| k.clone())
+            .filter(|k| k.contains("家宽") || k.contains("香港 01"))
+            .take(3)
+            .collect();
+        assert!(!sample_nodes.is_empty(), "need sample nodes");
+
+        let temp_port = pick_free_local_port().expect("free port");
+        let isolated = build_isolated_test_yaml(&orig_yaml, &sample_nodes, temp_port, &[])
+            .expect("build isolated yaml");
+
+        client.reload_payload(&isolated).await.expect("reload isolated");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+        let mode_during = client.get_config().await.expect("cfg").get("mode").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        println!("Mode during isolated test: {mode_during} (temp_port={temp_port})");
+        assert_eq!(mode_during, "rule", "must stay in rule mode!");
+
+        let proxy_url = format!("http://127.0.0.1:{temp_port}");
+        let mut ippure_ok = 0usize;
+        for node in &sample_nodes {
+            client.switch_proxy(TEST_GROUP_NAME, node).await.expect("switch");
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            let (ip_r, p0_r) = tokio::join!(
+                super::ippure::check_ippure(&proxy_url, 7),
+                super::ping0::check_ping0(&proxy_url, 6),
+            );
+            let base = strip_tag(node);
+            let (tag_single, _) = format_node_tag(&base, &SourceMode::Ippure, &ip_r, None);
+            let (tag_both, _) = format_node_tag(&base, &SourceMode::Both, &ip_r, Some(&p0_r));
+            println!("  NODE: {base}");
+            println!("    ippure: ok={} score={:?} cc={:?} res={:?} brd={:?} err={:?}", ip_r.success, ip_r.score, ip_r.country_code, ip_r.is_residential, ip_r.is_broadcast, ip_r.error);
+            println!("    ping0 : ok={} score={:?} err={:?}", p0_r.success, p0_r.score, p0_r.error);
+            println!("    single: {base}{tag_single}");
+            println!("    both  : {base}{tag_both}");
+            if ip_r.success {
+                ippure_ok += 1;
+            }
+        }
+
+        // 无痕恢复原始配置与选择
+        client.reload_payload(&orig_yaml).await.expect("restore orig");
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        super::restore_selections(&client, &prev_mode, &prev_sel, &std::collections::HashMap::new()).await;
+        assert!(ippure_ok >= 1, "expected at least 1 IPPure check to succeed through isolated listener");
     }
 }

@@ -6,13 +6,16 @@ pub mod scheduler;
 pub mod sensitive;
 pub mod verge;
 
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 use crate::checker::{clear_all_tags, run_full_check, ProgressEvent};
 use crate::config::{
-    load_last_report, load_settings, save_settings, AppSettings, LastReport,
+    app_data_dir, append_log, load_last_report, load_settings, save_settings, AppSettings,
+    LastReport,
 };
 use crate::notify::send_system_notification;
 use crate::scheduler::sync_system_schedule;
@@ -104,7 +107,10 @@ async fn start_check(
     .await;
 
     state.is_running.store(false, Ordering::SeqCst);
-    result.map_err(|e| e.to_string())
+    result.map_err(|e| {
+        append_log(&format!("检测异常: {e}"));
+        e.to_string()
+    })
 }
 
 #[tauri::command]
@@ -131,6 +137,33 @@ fn test_notification() -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn open_log_dir() -> Result<(), String> {
+    let dir = app_data_dir().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// 无头定时模式（由 macOS launchd / Windows Task Scheduler 拉起 `--scheduled`）
 /// 运行完毕发送系统通知后立即退出，实现平时 0 常驻
 pub fn run_scheduled_cli() {
@@ -142,29 +175,33 @@ pub fn run_scheduled_cli() {
     rt.block_on(async {
         let status = inspect_status().await;
         if !status.controller_connected {
-            println!(
-                "[Clash Verge Purity] 定时跳过：{}",
-                status.message
-            );
+            append_log(&format!("定时跳过: {}", status.message));
             return;
         }
         let settings = load_settings();
         let cancel = Arc::new(AtomicBool::new(false));
-        println!(
-            "[Clash Verge Purity] 开始定时检测 ({}，共 {} 节点)...",
+        append_log(&format!(
+            "定时任务触发: {}（共 {} 节点）",
             status.profile_name, status.node_count
-        );
+        ));
         match run_full_check(&settings, cancel, |evt| {
             if evt.stage == "checking" && !evt.last_tag.is_empty() {
-                println!("[{}/{}] {} {}", evt.done, evt.total, evt.current_node, evt.last_tag);
+                println!(
+                    "[{}/{}] {} {}",
+                    evt.done, evt.total, evt.current_node, evt.last_tag
+                );
             }
         })
         .await
         {
             Ok(report) => {
-                println!("[Clash Verge Purity] 定时检测完成: {}", report.notification_body());
+                println!(
+                    "[Clash Verge Purity] 定时检测完成: {}",
+                    report.notification_body()
+                );
             }
             Err(e) => {
+                append_log(&format!("定时检测失败: {e}"));
                 eprintln!("[Clash Verge Purity] 定时检测失败: {e}");
             }
         }
@@ -176,6 +213,28 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .manage(RunnerState::default())
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<RunnerState>();
+                if state.is_running.load(Ordering::SeqCst) {
+                    // 检测进行中拦截直接关闭：先触发停止并等待还原 Clash 配置后再退出
+                    api.prevent_close();
+                    state.cancel_flag.store(true, Ordering::SeqCst);
+                    let _ = window.emit("closing-restore", true);
+                    let is_running = Arc::clone(&state.is_running);
+                    let win = window.clone();
+                    tauri::async_runtime::spawn(async move {
+                        for _ in 0..75 {
+                            if !is_running.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                        let _ = win.destroy();
+                    });
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_status,
             get_settings,
@@ -189,6 +248,7 @@ pub fn run() {
             stop_check,
             clear_tags,
             test_notification,
+            open_log_dir,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

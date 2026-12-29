@@ -1,7 +1,10 @@
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
+use chrono::Local;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
 use crate::sensitive;
 
@@ -138,4 +141,74 @@ pub fn save_last_report(report: &LastReport) -> Result<()> {
     let json = serde_json::to_string_pretty(report)?;
     fs::write(path, json)?;
     Ok(())
+}
+
+/// 写入精简诊断日志（自动控制体积不超过 ~512 KB）
+pub fn append_log(message: &str) {
+    let Ok(dir) = app_data_dir() else {
+        return;
+    };
+    let path = dir.join("app.log");
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > 512 * 1024 {
+            let _ = fs::rename(&path, dir.join("app.log.prev"));
+        }
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+        let _ = writeln!(file, "[{ts}] {message}");
+    }
+}
+
+/// 跨进程防双开文件锁（防止手动检测与定时任务并发重载 Mihomo）
+pub struct RunLockGuard {
+    path: PathBuf,
+}
+
+impl RunLockGuard {
+    pub fn acquire() -> Result<Self> {
+        let dir = app_data_dir()?;
+        let path = dir.join("running.lock");
+
+        // 清理超过 2 小时的陈旧锁（例如极端断电残留）
+        if let Ok(meta) = fs::metadata(&path) {
+            if let Ok(modified) = meta.modified() {
+                if SystemTime::now()
+                    .duration_since(modified)
+                    .unwrap_or(Duration::ZERO)
+                    > Duration::from_secs(7200)
+                {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                let _ = writeln!(f, "pid={}", std::process::id());
+                Ok(Self { path })
+            }
+            Err(_) => Err(anyhow!("已有检测任务正在运行中，请等待其完成")),
+        }
+    }
+}
+
+impl Drop for RunLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_settings_json_serialization() {
+        let s = AppSettings::default();
+        let val = serde_json::to_value(&s).unwrap();
+        assert_eq!(val["source"], "ippure");
+        assert_eq!(val["schedule_period"], "every_3_days");
+        assert_eq!(val["block_sensitive"], false);
+    }
 }

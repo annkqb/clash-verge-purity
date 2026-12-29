@@ -122,14 +122,18 @@ export default function App() {
       setGroups(grps);
     })();
 
-    const unlistenPromise = listen<ProgressEvent>("check-progress", (event) => {
+    const unlistenProgress = listen<ProgressEvent>("check-progress", (event) => {
       setProgress(event.payload);
+    });
+    const unlistenClosing = listen<boolean>("closing-restore", () => {
+      showToast("正在停止检测并安全恢复 Clash 配置，完成后自动关闭...", "info");
     });
 
     return () => {
-      unlistenPromise.then((fn) => fn());
+      unlistenProgress.then((fn) => fn());
+      unlistenClosing.then((fn) => fn());
     };
-  }, [refreshStatus]);
+  }, [refreshStatus, showToast]);
 
   // 点击外部自动收起时间/敏感服务下拉栏
   useEffect(() => {
@@ -659,6 +663,17 @@ export default function App() {
       )}
 
       {toast && <div className={`toast toast-${toast.kind}`}>{toast.text}</div>}
+
+      <footer className="app-footer">
+        <span>v0.1.0</span>
+        <button
+          type="button"
+          className="footer-link"
+          onClick={() => void invoke("open_log_dir")}
+        >
+          打开日志目录
+        </button>
+      </footer>
     </main>
   );
 }

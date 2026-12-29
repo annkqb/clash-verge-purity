@@ -23,6 +23,74 @@ pub fn parse_hh_mm(time_str: &str) -> Result<(u32, u32)> {
     Ok((h, m))
 }
 
+#[cfg(target_os = "windows")]
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// 生成支持“休眠唤醒补跑（StartWhenAvailable）”与“电池模式照常运行”的 Windows Task Scheduler XML
+#[cfg(any(target_os = "windows", test))]
+pub fn build_windows_task_xml(exe_str: &str, period: &SchedulePeriod, hour: u32, minute: u32) -> String {
+    let start_boundary = format!("2026-01-01T{hour:02}:{minute:02}:00");
+    let schedule_block = match period {
+        SchedulePeriod::Daily => {
+            "<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>".to_string()
+        }
+        SchedulePeriod::Every3Days => {
+            "<ScheduleByDay><DaysInterval>3</DaysInterval></ScheduleByDay>".to_string()
+        }
+        SchedulePeriod::Weekly => {
+            "<ScheduleByWeek><DaysOfWeek><Monday /></DaysOfWeek><WeeksInterval>1</WeeksInterval></ScheduleByWeek>".to_string()
+        }
+    };
+
+    #[cfg(target_os = "windows")]
+    let escaped_exe = xml_escape(exe_str);
+    #[cfg(not(target_os = "windows"))]
+    let escaped_exe = exe_str
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Clash Verge Purity scheduled IP purity check</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <CalendarTrigger>
+      <StartBoundary>{start_boundary}</StartBoundary>
+      <Enabled>true</Enabled>
+      {schedule_block}
+    </CalendarTrigger>
+  </Triggers>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+    <ExecutionTimeLimit>PT1H</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{escaped_exe}</Command>
+      <Arguments>--scheduled</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
 /// 根据设置同步系统原生定时任务（平时 0 常驻，到点系统拉起 `--scheduled`）
 pub fn sync_system_schedule(settings: &AppSettings) -> Result<()> {
     if !settings.schedule_enabled {
@@ -34,6 +102,12 @@ pub fn sync_system_schedule(settings: &AppSettings) -> Result<()> {
 
     #[cfg(target_os = "macos")]
     {
+        if exe_str.starts_with("/Volumes/") {
+            return Err(anyhow!(
+                "请先将 Clash Verge Purity 拖入「应用程序（Applications）」文件夹后再开启定时任务"
+            ));
+        }
+
         let home = dirs::home_dir().context("无法获取 Home 目录")?;
         let agents_dir = home.join("Library/LaunchAgents");
         fs::create_dir_all(&agents_dir)?;
@@ -101,32 +175,24 @@ pub fn sync_system_schedule(settings: &AppSettings) -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        let time_arg = format!("{hour:02}:{minute:02}");
-        let tr_arg = format!("\"{exe_str}\" --scheduled");
-        let mut args = vec![
-            "/Create".to_string(),
-            "/F".to_string(),
-            "/TN".to_string(),
-            WIN_TASK_NAME.to_string(),
-            "/TR".to_string(),
-            tr_arg,
-            "/ST".to_string(),
-            time_arg,
-        ];
-        match settings.schedule_period {
-            SchedulePeriod::Daily => {
-                args.extend(["/SC".into(), "DAILY".into(), "/MO".into(), "1".into()]);
-            }
-            SchedulePeriod::Every3Days => {
-                args.extend(["/SC".into(), "DAILY".into(), "/MO".into(), "3".into()]);
-            }
-            SchedulePeriod::Weekly => {
-                args.extend(["/SC".into(), "WEEKLY".into(), "/D".into(), "MON".into()]);
-            }
+        let xml = build_windows_task_xml(&exe_str, &settings.schedule_period, hour, minute);
+        let xml_path = crate::config::app_data_dir()?.join("schedule_task.xml");
+        // Windows schtasks /XML 偏好 UTF-16LE 带 BOM，最兼容中文路径
+        let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+        for unit in xml.encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
         }
+        fs::write(&xml_path, utf16_bytes)?;
 
         let output = Command::new("schtasks")
-            .args(&args)
+            .args([
+                "/Create",
+                "/F",
+                "/TN",
+                WIN_TASK_NAME,
+                "/XML",
+                &xml_path.to_string_lossy(),
+            ])
             .output()
             .context("执行 schtasks 失败")?;
         if !output.status.success() {
@@ -169,5 +235,25 @@ pub fn remove_system_schedule() -> Result<()> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_windows_task_xml_has_wake_and_battery_flags() {
+        let xml = build_windows_task_xml(
+            r"C:\Program Files\Clash Verge Purity\clash-verge-purity.exe",
+            &SchedulePeriod::Every3Days,
+            3,
+            50,
+        );
+        assert!(xml.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<DaysInterval>3</DaysInterval>"));
+        assert!(xml.contains("2026-01-01T03:50:00"));
+        assert!(xml.contains("<Arguments>--scheduled</Arguments>"));
     }
 }

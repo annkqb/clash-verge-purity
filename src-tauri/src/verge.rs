@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Context, Result};
+use regex::Regex;
 use serde::Serialize;
 use serde_yaml::{Mapping, Value};
 use std::collections::HashMap;
@@ -10,7 +11,6 @@ use std::time::Duration;
 
 use crate::checker::format::{strip_tag, JS_SUFFIX_RE_PATTERN};
 use crate::mihomo::MihomoClient;
-use crate::sensitive;
 
 pub const TEST_GROUP_NAME: &str = "__PURITY_CHECKER__";
 pub const TEST_LISTENER_NAME: &str = "purity-checker-in";
@@ -73,6 +73,22 @@ fn read_yaml_file(path: &Path) -> Result<Value> {
 fn port_is_open(port: u16) -> bool {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+}
+
+/// 精准行级替换 YAML 顶层标量键值，绝不重排注释、多行字符串或 test_list SVG
+pub fn set_yaml_top_level_key(text: &str, key: &str, value: &str) -> String {
+    let pattern = format!(r"(?m)^({}\s*:).*$", regex::escape(key));
+    let re = Regex::new(&pattern).expect("valid yaml key regex");
+    if re.is_match(text) {
+        re.replace(text, format!("$1 {value}")).into_owned()
+    } else {
+        let mut out = text.to_string();
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("{key}: {value}\n"));
+        out
+    }
 }
 
 pub fn discover_context() -> Result<VergeContext> {
@@ -242,7 +258,7 @@ pub async fn inspect_status() -> VergeStatus {
     }
 }
 
-/// 一键自动在 verge.yaml 与 config.yaml 中开启外部控制器（修改前自动 .bak 备份）
+/// 一键自动开启外部控制器（采用精准行级替换，绝不破坏用户原有配置格式与注释）
 pub fn enable_external_controller() -> Result<String> {
     let data_dir = verge_data_dir()?;
     let verge_yaml = data_dir.join("verge.yaml");
@@ -252,41 +268,33 @@ pub fn enable_external_controller() -> Result<String> {
         return Err(anyhow!("未找到 verge.yaml，请先运行一次 Clash Verge Rev"));
     }
 
-    // 1. 备份并更新 verge.yaml
+    // 1. 备份并精准行级修改 verge.yaml
     let bak = data_dir.join("verge.yaml.purity.bak");
     if !bak.exists() {
         let _ = fs::copy(&verge_yaml, &bak);
     }
-    let mut verge_val = read_yaml_file(&verge_yaml)?;
-    if let Some(map) = verge_val.as_mapping_mut() {
-        map.insert(
-            Value::String("enable_external_controller".to_string()),
-            Value::Bool(true),
-        );
-    }
-    fs::write(&verge_yaml, serde_yaml::to_string(&verge_val)?)?;
+    let verge_text = fs::read_to_string(&verge_yaml)?;
+    let updated_verge = set_yaml_top_level_key(&verge_text, "enable_external_controller", "true");
+    fs::write(&verge_yaml, updated_verge)?;
 
-    // 2. 确保 config.yaml 含有 external-controller: 127.0.0.1:9097
+    // 2. 仅当 config.yaml 中 external-controller 缺失或为空时精准写入 127.0.0.1:9097
     if config_yaml.is_file() {
-        let cfg_bak = data_dir.join("config.yaml.purity.bak");
-        if !cfg_bak.exists() {
-            let _ = fs::copy(&config_yaml, &cfg_bak);
-        }
-        let mut cfg_val = read_yaml_file(&config_yaml)?;
-        if let Some(map) = cfg_val.as_mapping_mut() {
-            let ec_empty = map
-                .get(&Value::String("external-controller".to_string()))
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(true);
-            if ec_empty {
-                map.insert(
-                    Value::String("external-controller".to_string()),
-                    Value::String("127.0.0.1:9097".to_string()),
-                );
+        let cfg_val = read_yaml_file(&config_yaml)?;
+        let ec_empty = cfg_val
+            .get("external-controller")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if ec_empty {
+            let cfg_bak = data_dir.join("config.yaml.purity.bak");
+            if !cfg_bak.exists() {
+                let _ = fs::copy(&config_yaml, &cfg_bak);
             }
+            let cfg_text = fs::read_to_string(&config_yaml)?;
+            let updated_cfg =
+                set_yaml_top_level_key(&cfg_text, "external-controller", "127.0.0.1:9097");
+            fs::write(&config_yaml, updated_cfg)?;
         }
-        fs::write(&config_yaml, serde_yaml::to_string(&cfg_val)?)?;
     }
 
     Ok("外部控制器配置已写入，重启 Clash Verge Rev 后即可生效".to_string())
@@ -359,13 +367,12 @@ pub fn restart_clash_verge() -> Result<()> {
 /// 构造内存中的隔离测试 YAML：
 /// - 保持 mode: rule（绝不切全局！）
 /// - 新增独立策略组 __PURITY_CHECKER__ 与独立本地监听端口
-/// - 可选在顶部追加 18 组敏感服务 REJECT 规则
+/// - 可选在顶部直接内联追加解析好的 REJECT 规则（零 rule-providers 路径与超时风险）
 pub fn build_isolated_test_yaml(
     runtime_yaml_text: &str,
     live_nodes: &[String],
     temp_port: u16,
-    block_sensitive: bool,
-    blocked_groups: &[String],
+    inline_reject_rules: &[String],
 ) -> Result<String> {
     let mut doc: Value = serde_yaml::from_str(runtime_yaml_text)?;
     let map = doc
@@ -442,55 +449,19 @@ pub fn build_isolated_test_yaml(
         seq.push(Value::Mapping(listener));
     }
 
-    // 4. 若用户开启了“测速时禁止敏感应用联网”，追加对应 REJECT 规则与 rule-providers
-    if block_sensitive && !blocked_groups.is_empty() {
-        let additions = sensitive::build_mihomo_reject_additions(blocked_groups);
-
-        if !additions.providers.is_empty() {
-            let rp_key = Value::String("rule-providers".to_string());
-            let rp = map
-                .entry(rp_key)
-                .or_insert_with(|| Value::Mapping(Mapping::new()));
-            if let Some(rp_map) = rp.as_mapping_mut() {
-                for (name, url) in additions.providers {
-                    let mut p = Mapping::new();
-                    p.insert(Value::String("type".to_string()), Value::String("http".to_string()));
-                    p.insert(
-                        Value::String("behavior".to_string()),
-                        Value::String("classical".to_string()),
-                    );
-                    p.insert(
-                        Value::String("format".to_string()),
-                        Value::String("text".to_string()),
-                    );
-                    p.insert(Value::String("url".to_string()), Value::String(url));
-                    p.insert(
-                        Value::String("path".to_string()),
-                        Value::String(format!("./ruleset/{name}.list")),
-                    );
-                    p.insert(
-                        Value::String("interval".to_string()),
-                        Value::Number(86400u64.into()),
-                    );
-                    rp_map.insert(Value::String(name), Value::Mapping(p));
-                }
-            }
-        }
-
-        if !additions.rules.is_empty() {
-            let rules_key = Value::String("rules".to_string());
-            let existing = map
-                .remove(&rules_key)
-                .and_then(|v| v.as_sequence().cloned())
-                .unwrap_or_default();
-            let mut merged: Vec<Value> = additions
-                .rules
-                .into_iter()
-                .map(Value::String)
-                .collect();
-            merged.extend(existing);
-            map.insert(rules_key, Value::Sequence(merged));
-        }
+    // 4. 若启用了敏感服务禁网，直接把预缓存展开后的内联 REJECT 规则插入 rules 最顶部
+    if !inline_reject_rules.is_empty() {
+        let rules_key = Value::String("rules".to_string());
+        let existing = map
+            .remove(&rules_key)
+            .and_then(|v| v.as_sequence().cloned())
+            .unwrap_or_default();
+        let mut merged: Vec<Value> = inline_reject_rules
+            .iter()
+            .map(|r| Value::String(r.clone()))
+            .collect();
+        merged.extend(existing);
+        map.insert(rules_key, Value::Sequence(merged));
     }
 
     Ok(serde_yaml::to_string(&doc)?)
@@ -603,4 +574,25 @@ pub fn update_runtime_yaml(
     fs::write(&tmp, &serialized)?;
     fs::rename(&tmp, runtime_yaml)?;
     Ok((serialized, rename_map))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_line_level_yaml_edit_preserves_multiline_and_comments() {
+        let sample = "# keep comment\nverge_mixed_port: 7897\nenable_external_controller: false\npac_file_content: |\n  function FindProxyForURL() {\n    return \"DIRECT\";\n  }\n";
+        let out = set_yaml_top_level_key(sample, "enable_external_controller", "true");
+        assert!(out.contains("# keep comment\n"));
+        assert!(out.contains("enable_external_controller: true\n"));
+        assert!(out.contains("function FindProxyForURL()"));
+    }
+
+    #[test]
+    fn test_line_level_yaml_appends_missing_key() {
+        let sample = "verge_mixed_port: 7897\n";
+        let out = set_yaml_top_level_key(sample, "enable_external_controller", "true");
+        assert_eq!(out, "verge_mixed_port: 7897\nenable_external_controller: true\n");
+    }
 }
