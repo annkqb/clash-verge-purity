@@ -15,15 +15,15 @@ use std::time::{Duration, Instant};
 
 use crate::checker::format::{format_node_tag, strip_tag, ReportBucket};
 use crate::config::{
-    append_log, load_tag_backup, save_last_report, save_tag_backup, AppSettings, LastReport,
-    RunLockGuard, SourceMode,
+    append_log, load_tag_backup, save_last_report, save_profile_check_meta, save_tag_backup,
+    set_profile_check_tags_active, AppSettings, LastReport, ProfileCheckMeta, RunLockGuard,
+    SourceMode,
 };
 use crate::mihomo::{pick_free_local_port, MihomoClient};
 use crate::sensitive;
 use crate::verge::{
     build_isolated_test_yaml, discover_profile_context, read_existing_extend_script_tags,
-    update_profile_display_name, update_runtime_yaml, write_extend_script, EXT_PROXY_PREFIX,
-    TEST_GROUP_NAME,
+    update_runtime_yaml, write_extend_script, EXT_PROXY_PREFIX, TEST_GROUP_NAME,
 };
 
 const SKIP_KEYWORDS: &[&str] = &[
@@ -73,7 +73,7 @@ pub async fn clear_all_tags(target_uid: Option<&str>) -> Result<String> {
 
     let empty = HashMap::new();
     write_extend_script(ctx.script_file.as_deref(), &empty)?;
-    let _ = update_profile_display_name(&ctx.profile_uid, None);
+    let _ = set_profile_check_tags_active(&ctx.profile_uid, false);
 
     if ctx.is_active {
         let client = MihomoClient::new(&ctx.api_url, &ctx.secret)?;
@@ -96,6 +96,7 @@ pub async fn restore_saved_tags(target_uid: Option<&str>) -> Result<String> {
         .ok_or_else(|| anyhow!("订阅「{}」暂无本地可恢复的标签备份", ctx.profile_name))?;
 
     write_extend_script(ctx.script_file.as_deref(), &tag_map)?;
+    let _ = set_profile_check_tags_active(&ctx.profile_uid, true);
 
     if ctx.is_active {
         let client = MihomoClient::new(&ctx.api_url, &ctx.secret)?;
@@ -351,15 +352,20 @@ where
 
     let now = Local::now();
     let finished_at = now.format("%Y-%m-%d %H:%M").to_string();
-    let check_kind = if is_scheduled { "自动检测" } else { "手动检测" };
+    let finished_hm = now.format("%H:%M").to_string();
 
     if tested > 0 {
         let _ = save_tag_backup(&ctx.profile_uid, &tag_map);
+        let _ = save_profile_check_meta(
+            &ctx.profile_uid,
+            ProfileCheckMeta {
+                checked_at: finished_at.clone(),
+                checked_hm: finished_hm.clone(),
+                is_scheduled,
+                tags_active: true,
+            },
+        );
         write_extend_script(ctx.script_file.as_deref(), &tag_map)?;
-        let suffix = format!("{finished_at} {check_kind}");
-        if let Err(e) = update_profile_display_name(&ctx.profile_uid, Some(&suffix)) {
-            append_log(&format!("更新 Clash 订阅显示名失败（不影响节点标签）: {e}"));
-        }
         if ctx.is_active {
             let (clean_yaml, rename_map) = update_runtime_yaml(&ctx.runtime_yaml, &tag_map)?;
             client.reload_payload(&clean_yaml).await?;
@@ -379,7 +385,7 @@ where
 
     let report = LastReport {
         finished_at,
-        finished_hm: now.format("%H:%M").to_string(),
+        finished_hm,
         duration_secs: started.elapsed().as_secs(),
         profile_name: ctx.profile_name,
         total: tested,

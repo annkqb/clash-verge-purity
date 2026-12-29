@@ -10,7 +10,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::checker::format::{strip_tag, JS_SUFFIX_RE_PATTERN};
-use crate::config::has_tag_backup;
+use crate::config::{has_tag_backup, load_all_profile_check_meta};
 use crate::mihomo::MihomoClient;
 
 pub const TEST_GROUP_NAME: &str = "__PURITY_CHECKER__";
@@ -43,6 +43,8 @@ pub struct ProfileSummary {
     pub is_active: bool,
     pub node_count: usize,
     pub has_backup: bool,
+    pub last_checked_at: Option<String>,
+    pub last_check_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,52 +108,11 @@ pub fn set_yaml_top_level_key(text: &str, key: &str, value: &str) -> String {
     }
 }
 
-/// 去掉订阅名末尾由本工具追加的检测时间戳后缀（如 ` |2027-01-05 05:50 自动检测`）
+/// 去掉订阅名末尾可能残留的历史检测时间戳后缀（兼容旧版 v0.2.1–v0.2.3）
 pub fn strip_profile_check_suffix(name: &str) -> String {
     let re = Regex::new(r"\s*\|\s*\d{4}-\d{2}-\d{2}\s+\d{2}[:：]\d{2}\s*(?:自动|手动)?检测\s*$")
         .expect("valid profile suffix regex");
     re.replace(name, "").trim().to_string()
-}
-
-/// 精准行级替换 profiles.yaml 中指定 uid 订阅的 name 字段（不破坏其余订阅、格式与顺序）
-pub fn set_profile_name_in_yaml(text: &str, target_uid: &str, new_name: &str) -> Result<String> {
-    let quoted = serde_json::to_string(new_name)?;
-    let uid_marker = format!("- uid: {target_uid}");
-    let mut out = String::with_capacity(text.len() + 64);
-    let mut in_target = false;
-    let mut replaced = false;
-
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-        if trimmed.starts_with("- uid:") {
-            in_target = trimmed.trim() == uid_marker;
-            out.push_str(line);
-            continue;
-        }
-        if in_target && !replaced {
-            let trimmed_start = trimmed.trim_start();
-            if trimmed_start.starts_with("name:") && trimmed.starts_with("  ") && !trimmed.starts_with("    ") {
-                let indent_len = trimmed.len() - trimmed_start.len();
-                let indent = &trimmed[..indent_len];
-                let line_ending = if line.ends_with("\r\n") {
-                    "\r\n"
-                } else if line.ends_with('\n') {
-                    "\n"
-                } else {
-                    ""
-                };
-                out.push_str(&format!("{indent}name: {quoted}{line_ending}"));
-                replaced = true;
-                continue;
-            }
-        }
-        out.push_str(line);
-    }
-
-    if !replaced {
-        return Err(anyhow!("未在 profiles.yaml 中找到订阅 {target_uid} 的 name 字段"));
-    }
-    Ok(out)
 }
 
 fn atomic_write_file(dest: &Path, content: &str) -> Result<()> {
@@ -163,34 +124,6 @@ fn atomic_write_file(dest: &Path, content: &str) -> Result<()> {
         fs::write(dest, content)?;
     }
     Ok(())
-}
-
-/// 更新 Clash Verge Rev 订阅列表中指定订阅的显示名称（自动去重历史后缀，传 None 则还原为干净原名）
-pub fn update_profile_display_name(target_uid: &str, check_suffix: Option<&str>) -> Result<String> {
-    let data_dir = verge_data_dir()?;
-    let profiles_yaml = data_dir.join("profiles.yaml");
-    let raw_text = fs::read_to_string(&profiles_yaml)?;
-    let val: Value = serde_yaml::from_str(&raw_text)?;
-    let items = val
-        .get("items")
-        .and_then(|v| v.as_sequence())
-        .ok_or_else(|| anyhow!("profiles.yaml 缺少 items 列表"))?;
-    let current_name = items
-        .iter()
-        .find(|item| item.get("uid").and_then(|v| v.as_str()) == Some(target_uid))
-        .and_then(|item| item.get("name"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("找不到订阅 {target_uid}"))?;
-
-    let base_name = strip_profile_check_suffix(current_name);
-    let next_name = match check_suffix {
-        Some(suf) if !suf.trim().is_empty() => format!("{base_name} |{}", suf.trim()),
-        _ => base_name,
-    };
-
-    let updated = set_profile_name_in_yaml(&raw_text, target_uid, &next_name)?;
-    atomic_write_file(&profiles_yaml, &updated)?;
-    Ok(next_name)
 }
 
 /// 列出 Clash Verge Rev 全部订阅（remote/local），严格按 Clash 订阅列表逆序（最新添加排最前）
@@ -207,6 +140,7 @@ pub fn list_profiles() -> Vec<ProfileSummary> {
     let Some(items) = val.get("items").and_then(|v| v.as_sequence()) else {
         return Vec::new();
     };
+    let check_meta_map = load_all_profile_check_meta();
 
     let mut list: Vec<ProfileSummary> = Vec::new();
     for item in items {
@@ -228,6 +162,7 @@ pub fn list_profiles() -> Vec<ProfileSummary> {
         let name = strip_profile_check_suffix(raw_name);
         let updated = item.get("updated").and_then(|v| v.as_i64()).unwrap_or(0);
         let node_count = count_profile_nodes(&full_path);
+        let active_meta = check_meta_map.get(uid).filter(|m| m.tags_active);
 
         list.push(ProfileSummary {
             uid: uid.to_string(),
@@ -236,6 +171,14 @@ pub fn list_profiles() -> Vec<ProfileSummary> {
             is_active: uid == current_uid,
             node_count,
             has_backup: has_tag_backup(uid),
+            last_checked_at: active_meta.map(|m| m.checked_at.clone()),
+            last_check_kind: active_meta.map(|m| {
+                if m.is_scheduled {
+                    "自动测".to_string()
+                } else {
+                    "已测".to_string()
+                }
+            }),
         });
     }
 
@@ -562,8 +505,11 @@ pub fn build_isolated_test_yaml(
         Value::String("rule".to_string()),
     );
 
-    // 若测试非当前激活的 B 订阅，将 B 的节点临时追加到内存 proxies 中
+    // 若测试非当前激活的 B 订阅，将 B 的节点临时追加到内存 proxies 中；
+    // 同时修复跨订阅 DNS 陷阱：若当前订阅 A 的 proxy-server-nameserver 指向本机 fake-ip（如 127.0.0.1:7874），
+    // 会导致订阅 B 的节点服务器域名被解析成 198.18.x.x 假 IP 而全部超时，因此临时放行并走公共直连 DNS。
     if !extra_proxies.is_empty() {
+        let mut extra_hosts: Vec<String> = Vec::new();
         let proxies_key = Value::String("proxies".to_string());
         let proxies = map
             .entry(proxies_key)
@@ -576,7 +522,64 @@ pub fn build_isolated_test_yaml(
                     .unwrap_or(false)
             });
             for ep in extra_proxies {
+                if let Some(srv) = ep.get("server").and_then(|v| v.as_str()) {
+                    let host = srv.trim();
+                    if !host.is_empty()
+                        && host.parse::<std::net::IpAddr>().is_err()
+                        && !extra_hosts.iter().any(|h| h == host)
+                    {
+                        extra_hosts.push(host.to_string());
+                    }
+                }
                 seq.push(ep.clone());
+            }
+        }
+
+        if let Some(dns_map) = map
+            .get_mut(&Value::String("dns".to_string()))
+            .and_then(|v| v.as_mapping_mut())
+        {
+            if !extra_hosts.is_empty() {
+                let filter_key = Value::String("fake-ip-filter".to_string());
+                let filters = dns_map
+                    .entry(filter_key)
+                    .or_insert_with(|| Value::Sequence(Vec::new()));
+                if let Some(seq) = filters.as_sequence_mut() {
+                    for host in &extra_hosts {
+                        let v = Value::String(host.clone());
+                        if !seq.contains(&v) {
+                            seq.push(v);
+                        }
+                    }
+                }
+            }
+
+            let psn_key = Value::String("proxy-server-nameserver".to_string());
+            let has_loopback_psn = dns_map
+                .get(&psn_key)
+                .and_then(|v| v.as_sequence())
+                .map(|seq| {
+                    seq.iter().any(|item| {
+                        item.as_str()
+                            .map(|s| {
+                                s.contains("127.0.0.1")
+                                    || s.contains("localhost")
+                                    || s.contains("[::1]")
+                                    || s.contains("0.0.0.0")
+                            })
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+
+            if has_loopback_psn {
+                dns_map.insert(
+                    psn_key,
+                    Value::Sequence(vec![
+                        Value::String("223.5.5.5".to_string()),
+                        Value::String("119.29.29.29".to_string()),
+                    ]),
+                );
             }
         }
     }
@@ -793,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn test_profile_name_suffix_and_yaml_update() {
+    fn test_profile_name_suffix_strip() {
         assert_eq!(
             strip_profile_check_suffix("MESL |2027-01-05 05:50 自动检测"),
             "MESL"
@@ -802,14 +805,55 @@ mod tests {
             strip_profile_check_suffix("吹雪云 | 2026-12-29 19:15 手动检测"),
             "吹雪云"
         );
-        let sample = "current: uid2\nitems:\n- uid: uid1\n  type: remote\n  name: MESL\n  selected:\n  - name: GLOBAL\n    now: HK\n- uid: uid2\n  type: remote\n  name: MESL\n  updated: 1798380745\n";
-        let out = set_profile_name_in_yaml(sample, "uid2", "MESL |2026-12-29 05:50 自动检测").unwrap();
+    }
+
+    #[test]
+    fn test_cross_profile_extra_proxies_bypass_fake_ip_dns() {
+        let runtime_yaml = r#"
+mode: rule
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-filter:
+    - '*.lan'
+  proxy-server-nameserver:
+    - udp://127.0.0.1:7874
+proxies: []
+proxy-groups: []
+rules: []
+"#;
+        let extra: Value = serde_yaml::from_str(
+            "name: __purity_ext__0_hk\ntype: vless\nserver: chuixuevl9.blowingsnowclouds.cc\nport: 443\n",
+        )
+        .unwrap();
+        let out = build_isolated_test_yaml(
+            runtime_yaml,
+            &["__purity_ext__0_hk".to_string()],
+            &[extra],
+            18888,
+            &[],
+        )
+        .unwrap();
         let parsed: Value = serde_yaml::from_str(&out).unwrap();
-        let items = parsed.get("items").unwrap().as_sequence().unwrap();
-        assert_eq!(items[0].get("name").unwrap().as_str().unwrap(), "MESL");
-        assert_eq!(
-            items[1].get("name").unwrap().as_str().unwrap(),
-            "MESL |2026-12-29 05:50 自动检测"
-        );
+        let dns = parsed.get("dns").unwrap();
+        let filters: Vec<&str> = dns
+            .get("fake-ip-filter")
+            .unwrap()
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(filters.contains(&"chuixuevl9.blowingsnowclouds.cc"));
+        let psn: Vec<&str> = dns
+            .get("proxy-server-nameserver")
+            .unwrap()
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(!psn.iter().any(|s| s.contains("127.0.0.1")));
+        assert!(psn.contains(&"223.5.5.5"));
     }
 }

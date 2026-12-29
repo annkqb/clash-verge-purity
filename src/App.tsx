@@ -21,6 +21,8 @@ interface ProfileSummary {
   is_active: boolean;
   node_count: number;
   has_backup: boolean;
+  last_checked_at: string | null;
+  last_check_kind: string | null;
 }
 
 interface VergeStatus {
@@ -114,6 +116,16 @@ function formatRelativeUpdated(updatedSec: number): string {
   if (diff < 30 * 86400) return `${Math.floor(diff / 86400)} 天前`;
   if (diff < 365 * 86400) return `${Math.floor(diff / (30 * 86400))} 个月前`;
   return `${Math.floor(diff / (365 * 86400))} 年前`;
+}
+
+function formatCheckedStamp(checkedAt: string): string {
+  // checkedAt 格式: "YYYY-MM-DD HH:MM"
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const [datePart, timePart] = checkedAt.split(" ");
+  if (datePart === today && timePart) return timePart;
+  if (datePart && timePart) return `${datePart.slice(5)} ${timePart}`;
+  return checkedAt;
 }
 
 function formatDuration(secs: number): string {
@@ -467,11 +479,17 @@ export default function App() {
                 onChange={(e) => setSelectedUid(e.target.value)}
                 title="选择要检测的订阅（与 Clash 订阅页一致，最新添加排最前）"
               >
-                {status.profiles.map((p) => (
-                  <option key={p.uid} value={p.uid}>
-                    {p.name} ({formatRelativeUpdated(p.updated)})
-                  </option>
-                ))}
+                {status.profiles.map((p) => {
+                  const checkedSuffix = p.last_checked_at
+                    ? ` · ${formatCheckedStamp(p.last_checked_at)} ${p.last_check_kind ?? "已测"}`
+                    : "";
+                  return (
+                    <option key={p.uid} value={p.uid}>
+                      {p.name} ({formatRelativeUpdated(p.updated)}
+                      {checkedSuffix})
+                    </option>
+                  );
+                })}
               </select>
             )}
             <button

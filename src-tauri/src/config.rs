@@ -143,6 +143,52 @@ pub fn save_last_report(report: &LastReport) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileCheckMeta {
+    pub checked_at: String,
+    pub checked_hm: String,
+    pub is_scheduled: bool,
+    #[serde(default = "default_true")]
+    pub tags_active: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn load_all_profile_check_meta() -> std::collections::HashMap<String, ProfileCheckMeta> {
+    let Ok(dir) = app_data_dir() else {
+        return std::collections::HashMap::new();
+    };
+    let path = dir.join("profile_checks.json");
+    let Ok(text) = fs::read_to_string(path) else {
+        return std::collections::HashMap::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn save_profile_check_meta(profile_uid: &str, meta: ProfileCheckMeta) -> Result<()> {
+    let dir = app_data_dir()?;
+    let path = dir.join("profile_checks.json");
+    let mut all = load_all_profile_check_meta();
+    all.insert(profile_uid.to_string(), meta);
+    let json = serde_json::to_string_pretty(&all)?;
+    fs::write(path, json)?;
+    Ok(())
+}
+
+pub fn set_profile_check_tags_active(profile_uid: &str, active: bool) -> Result<()> {
+    let dir = app_data_dir()?;
+    let path = dir.join("profile_checks.json");
+    let mut all = load_all_profile_check_meta();
+    if let Some(entry) = all.get_mut(profile_uid) {
+        entry.tags_active = active;
+        let json = serde_json::to_string_pretty(&all)?;
+        fs::write(path, json)?;
+    }
+    Ok(())
+}
+
 /// 按订阅 UID 备份 / 读取节点纯净度标签映射（用于误点「清除标签」后一键恢复）
 pub fn save_tag_backup(profile_uid: &str, tag_map: &std::collections::HashMap<String, String>) -> Result<()> {
     if tag_map.is_empty() {

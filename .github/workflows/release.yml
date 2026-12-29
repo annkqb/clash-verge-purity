@@ -5,56 +5,118 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "可选：手动指定要构建/发布的 tag（如 v0.2.4），留空则使用当前分支最新 tag"
+        required: false
+        type: string
 
 permissions:
   contents: write
 
 jobs:
-  publish-tauri:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macos-latest
-            args: --target aarch64-apple-darwin
-          - platform: macos-latest
-            args: --target x86_64-apple-darwin
-          - platform: windows-latest
-            args: ""
-    runs-on: ${{ matrix.platform }}
+  resolve-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: tag
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          else
+            LATEST_TAG=$(git describe --tags --abbrev=0)
+            echo "tag=${LATEST_TAG}" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-windows:
+    needs: resolve-tag
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.tag }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       - name: Install frontend dependencies
         run: npm ci
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "Clash Verge Purity ${{ github.ref_name }}"
-          releaseBody: "构建上传中，三端产物完成后将自动写入更新日志并发布为 Latest..."
+          tagName: ${{ needs.resolve-tag.outputs.tag }}
+          releaseName: "Clash Verge Purity ${{ needs.resolve-tag.outputs.tag }}"
+          releaseBody: "构建上传中，全部平台完成后将自动写入更新日志并发布为 Latest..."
           releaseDraft: true
           prerelease: false
-          args: ${{ matrix.args }}
+
+  build-macos:
+    needs: resolve-tag
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.tag }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Build & upload macOS (Apple Silicon)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ needs.resolve-tag.outputs.tag }}
+          releaseName: "Clash Verge Purity ${{ needs.resolve-tag.outputs.tag }}"
+          releaseBody: "构建上传中，全部平台完成后将自动写入更新日志并发布为 Latest..."
+          releaseDraft: true
+          prerelease: false
+          args: --target aarch64-apple-darwin
+      - name: Build & upload macOS (Intel)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ needs.resolve-tag.outputs.tag }}
+          releaseName: "Clash Verge Purity ${{ needs.resolve-tag.outputs.tag }}"
+          releaseBody: "构建上传中，全部平台完成后将自动写入更新日志并发布为 Latest..."
+          releaseDraft: true
+          prerelease: false
+          args: --target x86_64-apple-darwin
 
   publish-release:
-    needs: publish-tauri
+    needs: [resolve-tag, build-windows, build-macos]
+    if: always() && needs.resolve-tag.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.tag }}
       - name: Extract changelog & publish GitHub Release
         uses: actions/github-script@v7
+        env:
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+          WIN_RESULT: ${{ needs.build-windows.result }}
+          MAC_RESULT: ${{ needs.build-macos.result }}
         with:
           script: |
             const fs = require('fs');
-            const tag = context.ref.replace('refs/tags/', '');
+            const tag = process.env.RELEASE_TAG;
+            const winOk = process.env.WIN_RESULT === 'success';
+            const macOk = process.env.MAC_RESULT === 'success';
             const { owner, repo } = context.repo;
 
             let notes = '';
@@ -99,13 +161,21 @@ jobs:
               '> macOS 首次打开如提示「已损坏」，拖入「应用程序」后在终端运行：`xattr -cr "/Applications/Clash Verge Purity.app"`',
             ].join('\n');
 
-            const body = `${notes}\n${installFooter}`;
-
             const releases = await github.rest.repos.listReleases({ owner, repo, per_page: 20 });
             const target = releases.data.find((r) => r.tag_name === tag);
             if (!target) {
-              throw new Error(`未找到 tag=${tag} 对应的 Release 草稿`);
+              throw new Error(`未找到 tag=${tag} 对应的 Release 草稿（Windows=${winOk}, macOS=${macOk}）`);
             }
+
+            const assetNames = (target.assets || []).map((a) => a.name);
+            const hasWinAsset = assetNames.some((n) => n.endsWith('.exe') || n.endsWith('.msi'));
+            const hasMacAsset = assetNames.some((n) => n.endsWith('.dmg'));
+            const statusNote = (!winOk || !macOk)
+              ? `\n\n> ⚠️ 本次云端构建状态：Windows ${hasWinAsset ? '✅ 已上传' : '❌ 待重试'} · macOS ${hasMacAsset ? '✅ 已上传' : '❌ 待重试'}（如遇 GitHub 云端机器排队超时，可在 Actions 点击 Re-run failed jobs 补传）`
+              : '';
+
+            const body = `${notes}${statusNote}\n${installFooter}`;
+            const shouldPublish = hasWinAsset || hasMacAsset;
 
             await github.rest.repos.updateRelease({
               owner,
@@ -113,8 +183,8 @@ jobs:
               release_id: target.id,
               name: `Clash Verge Purity ${tag}`,
               body,
-              draft: false,
+              draft: !shouldPublish,
               prerelease: tag.includes('-'),
-              make_latest: tag.includes('-') ? 'false' : 'true',
+              make_latest: shouldPublish && !tag.includes('-') ? 'true' : 'false',
             });
-            console.log(`Published release ${tag} (id=${target.id}) as Latest!`);
+            console.log(`Updated release ${tag}: published=${shouldPublish}, assets=${assetNames.join(', ')}`);
