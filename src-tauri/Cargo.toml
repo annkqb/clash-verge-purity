@@ -1,6 +1,6 @@
 [package]
 name = "clash-verge-purity"
-version = "0.2.0"
+version = "0.2.1"
 description = "Automatic IP purity checker and Clash Verge Rev synchronizer"
 authors = ["annkqb"]
 license = "GPL-3.0"

@@ -47,8 +47,31 @@ pub async fn check_ippure(proxy_url: &str, timeout_secs: u64) -> SourceCheckResu
     let mut last_err = None;
     for url in IPPURE_ENDPOINTS {
         match client.get(*url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                match resp.json::<IpPureResponse>().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let body = match resp.text().await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                        continue;
+                    }
+                };
+                if body.contains("<title>Just a moment...</title>")
+                    || body.contains("challenge-platform")
+                    || body.contains("cf-turnstile")
+                    || status.as_u16() == 403
+                {
+                    // Cloudflare 盾拦截针对的是当前节点出口 IP，换同源镜像一样会被拦，直接返回避免白等超时
+                    return SourceCheckResult {
+                        error: Some("Cloudflare 验证拦截".to_string()),
+                        ..Default::default()
+                    };
+                }
+                if !status.is_success() {
+                    last_err = Some(format!("HTTP {}", status.as_u16()));
+                    continue;
+                }
+                match serde_json::from_str::<IpPureResponse>(&body) {
                     Ok(data) if data.fraud_score.is_some() => {
                         return SourceCheckResult {
                             success: true,
@@ -60,11 +83,10 @@ pub async fn check_ippure(proxy_url: &str, timeout_secs: u64) -> SourceCheckResu
                             error: None,
                         };
                     }
-                    Ok(_) => last_err = Some("响应缺少评分字段".to_string()),
+                    Ok(_) => last_err = Some("响应缺少评分字段（可能走了 IPv6）".to_string()),
                     Err(e) => last_err = Some(format!("JSON 解析失败: {e}")),
                 }
             }
-            Ok(resp) => last_err = Some(format!("HTTP {}", resp.status().as_u16())),
             Err(e) => last_err = Some(e.to_string()),
         }
     }

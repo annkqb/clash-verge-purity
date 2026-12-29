@@ -106,7 +106,85 @@ pub fn set_yaml_top_level_key(text: &str, key: &str, value: &str) -> String {
     }
 }
 
-/// 列出 Clash Verge Rev 全部订阅（remote/local），按更新时间从新到旧排序
+/// 去掉订阅名末尾由本工具追加的检测时间戳后缀（如 ` |2027-01-05 05:50 自动检测`）
+pub fn strip_profile_check_suffix(name: &str) -> String {
+    let re = Regex::new(r"\s*\|\s*\d{4}-\d{2}-\d{2}\s+\d{2}[:：]\d{2}\s*(?:自动|手动)?检测\s*$")
+        .expect("valid profile suffix regex");
+    re.replace(name, "").trim().to_string()
+}
+
+/// 精准行级替换 profiles.yaml 中指定 uid 订阅的 name 字段（不破坏其余订阅、格式与顺序）
+pub fn set_profile_name_in_yaml(text: &str, target_uid: &str, new_name: &str) -> Result<String> {
+    let quoted = serde_json::to_string(new_name)?;
+    let uid_marker = format!("- uid: {target_uid}");
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut in_target = false;
+    let mut replaced = false;
+
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.starts_with("- uid:") {
+            in_target = trimmed.trim() == uid_marker;
+            out.push_str(line);
+            continue;
+        }
+        if in_target && !replaced {
+            let trimmed_start = trimmed.trim_start();
+            if trimmed_start.starts_with("name:") && trimmed.starts_with("  ") && !trimmed.starts_with("    ") {
+                let indent_len = trimmed.len() - trimmed_start.len();
+                let indent = &trimmed[..indent_len];
+                let line_ending = if line.ends_with("\r\n") {
+                    "\r\n"
+                } else if line.ends_with('\n') {
+                    "\n"
+                } else {
+                    ""
+                };
+                out.push_str(&format!("{indent}name: {quoted}{line_ending}"));
+                replaced = true;
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+
+    if !replaced {
+        return Err(anyhow!("未在 profiles.yaml 中找到订阅 {target_uid} 的 name 字段"));
+    }
+    Ok(out)
+}
+
+/// 更新 Clash Verge Rev 订阅列表中指定订阅的显示名称（自动去重历史后缀，传 None 则还原为干净原名）
+pub fn update_profile_display_name(target_uid: &str, check_suffix: Option<&str>) -> Result<String> {
+    let data_dir = verge_data_dir()?;
+    let profiles_yaml = data_dir.join("profiles.yaml");
+    let raw_text = fs::read_to_string(&profiles_yaml)?;
+    let val: Value = serde_yaml::from_str(&raw_text)?;
+    let items = val
+        .get("items")
+        .and_then(|v| v.as_sequence())
+        .ok_or_else(|| anyhow!("profiles.yaml 缺少 items 列表"))?;
+    let current_name = items
+        .iter()
+        .find(|item| item.get("uid").and_then(|v| v.as_str()) == Some(target_uid))
+        .and_then(|item| item.get("name"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("找不到订阅 {target_uid}"))?;
+
+    let base_name = strip_profile_check_suffix(current_name);
+    let next_name = match check_suffix {
+        Some(suf) if !suf.trim().is_empty() => format!("{base_name} |{}", suf.trim()),
+        _ => base_name,
+    };
+
+    let updated = set_profile_name_in_yaml(&raw_text, target_uid, &next_name)?;
+    let tmp = profiles_yaml.with_extension("yaml.purity.tmp");
+    fs::write(&tmp, &updated)?;
+    fs::rename(&tmp, &profiles_yaml)?;
+    Ok(next_name)
+}
+
+/// 列出 Clash Verge Rev 全部订阅（remote/local），严格按 Clash 订阅列表逆序（最新添加排最前）
 pub fn list_profiles() -> Vec<ProfileSummary> {
     let Ok(data_dir) = verge_data_dir() else {
         return Vec::new();
@@ -137,11 +215,8 @@ pub fn list_profiles() -> Vec<ProfileSummary> {
         if !full_path.is_file() {
             continue;
         }
-        let name = item
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or(uid)
-            .to_string();
+        let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or(uid);
+        let name = strip_profile_check_suffix(raw_name);
         let updated = item.get("updated").and_then(|v| v.as_i64()).unwrap_or(0);
         let node_count = count_profile_nodes(&full_path);
 
@@ -155,8 +230,8 @@ pub fn list_profiles() -> Vec<ProfileSummary> {
         });
     }
 
-    // 按更新时间从新到旧排序
-    list.sort_by(|a, b| b.updated.cmp(&a.updated));
+    // 与 Clash Verge 订阅页顺序对齐：profiles.yaml 末尾是最新添加的，逆序后最新排最前
+    list.reverse();
     list
 }
 
@@ -202,11 +277,11 @@ pub fn discover_profile_context(target_uid: Option<&str>) -> Result<VergeContext
         .find(|item| item.get("uid").and_then(|v| v.as_str()) == Some(resolved_uid.as_str()))
         .ok_or_else(|| anyhow!("找不到指定订阅 ({resolved_uid})"))?;
 
-    let profile_name = target_item
+    let raw_profile_name = target_item
         .get("name")
         .and_then(|v| v.as_str())
-        .unwrap_or(&resolved_uid)
-        .to_string();
+        .unwrap_or(&resolved_uid);
+    let profile_name = strip_profile_check_suffix(raw_profile_name);
 
     let profile_rel = target_item
         .get("file")
@@ -708,5 +783,26 @@ mod tests {
         let sample = "verge_mixed_port: 7897\n";
         let out = set_yaml_top_level_key(sample, "enable_external_controller", "true");
         assert_eq!(out, "verge_mixed_port: 7897\nenable_external_controller: true\n");
+    }
+
+    #[test]
+    fn test_profile_name_suffix_and_yaml_update() {
+        assert_eq!(
+            strip_profile_check_suffix("MESL |2027-01-05 05:50 自动检测"),
+            "MESL"
+        );
+        assert_eq!(
+            strip_profile_check_suffix("吹雪云 | 2026-12-29 19:15 手动检测"),
+            "吹雪云"
+        );
+        let sample = "current: uid2\nitems:\n- uid: uid1\n  type: remote\n  name: MESL\n  selected:\n  - name: GLOBAL\n    now: HK\n- uid: uid2\n  type: remote\n  name: MESL\n  updated: 1798380745\n";
+        let out = set_profile_name_in_yaml(sample, "uid2", "MESL |2026-12-29 05:50 自动检测").unwrap();
+        let parsed: Value = serde_yaml::from_str(&out).unwrap();
+        let items = parsed.get("items").unwrap().as_sequence().unwrap();
+        assert_eq!(items[0].get("name").unwrap().as_str().unwrap(), "MESL");
+        assert_eq!(
+            items[1].get("name").unwrap().as_str().unwrap(),
+            "MESL |2026-12-29 05:50 自动检测"
+        );
     }
 }

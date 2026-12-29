@@ -22,7 +22,8 @@ use crate::mihomo::{pick_free_local_port, MihomoClient};
 use crate::sensitive;
 use crate::verge::{
     build_isolated_test_yaml, discover_profile_context, read_existing_extend_script_tags,
-    update_runtime_yaml, write_extend_script, EXT_PROXY_PREFIX, TEST_GROUP_NAME,
+    update_profile_display_name, update_runtime_yaml, write_extend_script, EXT_PROXY_PREFIX,
+    TEST_GROUP_NAME,
 };
 
 const SKIP_KEYWORDS: &[&str] = &[
@@ -72,6 +73,7 @@ pub async fn clear_all_tags(target_uid: Option<&str>) -> Result<String> {
 
     let empty = HashMap::new();
     write_extend_script(ctx.script_file.as_deref(), &empty)?;
+    let _ = update_profile_display_name(&ctx.profile_uid, None);
 
     if ctx.is_active {
         let client = MihomoClient::new(&ctx.api_url, &ctx.secret)?;
@@ -128,6 +130,7 @@ pub async fn restore_saved_tags(target_uid: Option<&str>) -> Result<String> {
 pub async fn run_full_check<F>(
     settings: &AppSettings,
     target_uid: Option<&str>,
+    is_scheduled: bool,
     cancel_flag: Arc<AtomicBool>,
     mut on_progress: F,
 ) -> Result<LastReport>
@@ -258,6 +261,7 @@ where
 
     let mut tag_map: HashMap<String, String> = HashMap::new();
     let mut counts = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut cf_blocked_count = 0usize;
     let mut tested = 0usize;
 
     for (idx, (base_name, live_name)) in targets.iter().enumerate() {
@@ -281,17 +285,17 @@ where
 
         let (ip_res, p0_res) = match settings.source {
             SourceMode::Ippure => {
-                let ip_r = ippure::check_ippure(&proxy_url, 7).await;
+                let ip_r = ippure::check_ippure(&proxy_url, 8).await;
                 (Some(ip_r), None)
             }
             SourceMode::Ping0 => {
-                let p0_r = ping0::check_ping0(&proxy_url, 7).await;
+                let p0_r = ping0::check_ping0(&proxy_url, 8).await;
                 (None, Some(p0_r))
             }
             SourceMode::Both => {
                 let (ip_r, p0_r) = tokio::join!(
-                    ippure::check_ippure(&proxy_url, 6),
-                    ping0::check_ping0(&proxy_url, 6),
+                    ippure::check_ippure(&proxy_url, 8),
+                    ping0::check_ping0(&proxy_url, 8),
                 );
                 (Some(ip_r), Some(p0_r))
             }
@@ -308,7 +312,22 @@ where
             ReportBucket::ResidentialBroadcast => counts.1 += 1,
             ReportBucket::DatacenterNative => counts.2 += 1,
             ReportBucket::DatacenterBroadcast => counts.3 += 1,
-            ReportBucket::Timeout => counts.4 += 1,
+            ReportBucket::Timeout => {
+                counts.4 += 1;
+                let ip_cf = ip_res
+                    .as_ref()
+                    .and_then(|r| r.error.as_deref())
+                    .map(|e| e.contains("Cloudflare"))
+                    .unwrap_or(false);
+                let p0_cf = p0_res
+                    .as_ref()
+                    .and_then(|r| r.error.as_deref())
+                    .map(|e| e.contains("Cloudflare"))
+                    .unwrap_or(false);
+                if ip_cf || p0_cf {
+                    cf_blocked_count += 1;
+                }
+            }
         }
         tag_map.insert(base_name.clone(), tag.clone());
         tested += 1;
@@ -330,9 +349,17 @@ where
         stage: "syncing".to_string(),
     });
 
+    let now = Local::now();
+    let finished_at = now.format("%Y-%m-%d %H:%M").to_string();
+    let check_kind = if is_scheduled { "自动检测" } else { "手动检测" };
+
     if tested > 0 {
         let _ = save_tag_backup(&ctx.profile_uid, &tag_map);
         write_extend_script(ctx.script_file.as_deref(), &tag_map)?;
+        let suffix = format!("{finished_at} {check_kind}");
+        if let Err(e) = update_profile_display_name(&ctx.profile_uid, Some(&suffix)) {
+            append_log(&format!("更新 Clash 订阅显示名失败（不影响节点标签）: {e}"));
+        }
         if ctx.is_active {
             let (clean_yaml, rename_map) = update_runtime_yaml(&ctx.runtime_yaml, &tag_map)?;
             client.reload_payload(&clean_yaml).await?;
@@ -350,9 +377,8 @@ where
         restore_selections(&client, &prev_mode, &prev_selections, &identity_map).await;
     }
 
-    let now = Local::now();
     let report = LastReport {
-        finished_at: now.format("%Y-%m-%d %H:%M").to_string(),
+        finished_at,
         finished_hm: now.format("%H:%M").to_string(),
         duration_secs: started.elapsed().as_secs(),
         profile_name: ctx.profile_name,
@@ -366,7 +392,15 @@ where
 
     if tested > 0 {
         let _ = save_last_report(&report);
-        append_log(&format!("检测完成: {}", report.notification_body()));
+        if cf_blocked_count > 0 {
+            append_log(&format!(
+                "检测完成: {}（其中 {} 个超时节点触发了测速站 Cloudflare 盾拦截，不代表节点不能用）",
+                report.notification_body(),
+                cf_blocked_count
+            ));
+        } else {
+            append_log(&format!("检测完成: {}", report.notification_body()));
+        }
     }
 
     Ok(report)

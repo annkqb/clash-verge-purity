@@ -99,10 +99,22 @@ const STAT_META = [
   {
     key: "timeout" as const,
     label: "⚪ 超时",
-    tipTitle: "⚪ 超时（Clash 显示：⚪超时）",
-    tipDesc: "节点无响应、测速超时或被测速网站风控拦截",
+    tipTitle: "⚪ 超时（超时不等于不能用）",
+    tipDesc:
+      "可能是接口超时，或该节点 IP 触发了 IPPure/Ping0 的 Cloudflare 验证盾（浏览器可手动过盾，纯接口会被拦截），不等于节点不能用",
   },
 ];
+
+function formatRelativeUpdated(updatedSec: number): string {
+  if (!updatedSec || updatedSec <= 0) return "未更新";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - updatedSec);
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+  if (diff < 30 * 86400) return `${Math.floor(diff / 86400)} 天前`;
+  if (diff < 365 * 86400) return `${Math.floor(diff / (30 * 86400))} 个月前`;
+  return `${Math.floor(diff / (365 * 86400))} 年前`;
+}
 
 function formatDuration(secs: number): string {
   if (secs < 60) return `${secs} 秒`;
@@ -453,11 +465,11 @@ export default function App() {
                 disabled={checking}
                 value={selectedUid}
                 onChange={(e) => setSelectedUid(e.target.value)}
-                title="选择要检测的订阅（按更新时间从新到旧排序，可在不中断当前订阅的前提下检测其他订阅）"
+                title="选择要检测的订阅（与 Clash 订阅页一致，最新添加排最前）"
               >
                 {status.profiles.map((p) => (
                   <option key={p.uid} value={p.uid}>
-                    {p.name} ({p.node_count}){p.is_active ? " · 当前" : ""}
+                    {p.name} ({formatRelativeUpdated(p.updated)})
                   </option>
                 ))}
               </select>
@@ -600,11 +612,11 @@ export default function App() {
         <div className="legend-inline">
           <div className="legend-line">
             <span className="legend-key">格式</span>
-            <span>原名 |✓或落地|分数|场景（单源 1 球 / 双源前 IPPure 后 Ping0，悬停上方看区别）</span>
+            <span>原节点名 |✓或实际落地地址|节点纯净度 越低越好 |场景标签</span>
           </div>
           <div className="legend-line">
             <span className="legend-key">球色</span>
-            <span>🔵0-15 极纯 · 🟢16-30 纯净 · 🟡31-50 一般 · 🟠51-70 偏脏 · 🔴71+ 高危 · ⚪✕失败</span>
+            <span>🔵0-15 极纯 · 🟢16-30 纯净 · 🟡31-50 一般 · 🟠51-70 偏脏 · 🔴71+ 高危 · ⚪✕失败（超时不等于不能用）</span>
           </div>
         </div>
       </section>
@@ -612,9 +624,12 @@ export default function App() {
       {/* 4. 极简设置区 */}
       {settings && (
         <section className="card settings-card">
-          {/* 测速源：IPPure 与 Ping0 双勾选框（去掉重复说明文字） */}
+          {/* 测速源：IPPure 与 Ping0 双勾选框 + 双球顺序说明 */}
           <div className="setting-row">
-            <div className="setting-label">测速源</div>
+            <div className="setting-info">
+              <div className="setting-label">测速源</div>
+              <div className="setting-hint">双球时：前面是 IPPure，后面是 Ping0</div>
+            </div>
             <div className="source-checks">
               <label className="source-check">
                 <input

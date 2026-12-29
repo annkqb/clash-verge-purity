@@ -204,9 +204,15 @@ async fn start_check(
     let cancel = Arc::clone(&state.cancel_flag);
     let settings = load_settings();
 
-    let result = run_full_check(&settings, profile_uid.as_deref(), cancel, |evt: ProgressEvent| {
-        let _ = app.emit("check-progress", evt);
-    })
+    let result = run_full_check(
+        &settings,
+        profile_uid.as_deref(),
+        false,
+        cancel,
+        |evt: ProgressEvent| {
+            let _ = app.emit("check-progress", evt);
+        },
+    )
     .await;
 
     state.is_running.store(false, Ordering::SeqCst);
@@ -317,7 +323,7 @@ pub fn run_scheduled_cli() {
             "定时任务触发: {}（共 {} 节点）",
             status.profile_name, status.node_count
         ));
-        match run_full_check(&settings, None, cancel, |evt| {
+        match run_full_check(&settings, None, true, cancel, |evt| {
             if evt.stage == "checking" && !evt.last_tag.is_empty() {
                 println!(
                     "[{}/{}] {} {}",
