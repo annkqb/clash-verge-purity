@@ -1,0 +1,155 @@
+name: Backfill Historical Releases (v0.1.0 ~ v0.2.3)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/backfill-releases.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-missing-macos:
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        tag: ["v0.2.2", "v0.2.3"]
+    runs-on: macos-latest
+    steps:
+      - name: Check whether macOS .dmg assets already exist
+        id: check
+        uses: actions/github-script@v7
+        env:
+          TARGET_TAG: ${{ matrix.tag }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const tag = process.env.TARGET_TAG;
+            const releases = await github.rest.repos.listReleases({ owner, repo, per_page: 30 });
+            const rel = releases.data.find((r) => r.tag_name === tag);
+            const assets = (rel && rel.assets) ? rel.assets.map((a) => a.name) : [];
+            const hasArm = assets.some((n) => n.includes('aarch64') && n.endsWith('.dmg'));
+            const hasX64 = assets.some((n) => n.includes('x64') && n.endsWith('.dmg'));
+            core.setOutput('need_arm', String(!hasArm));
+            core.setOutput('need_x64', String(!hasX64));
+            console.log(`${tag}: existing assets=${assets.join(', ')} | need_arm=${!hasArm} need_x64=${!hasX64}`);
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.need_arm == 'true' || steps.check.outputs.need_x64 == 'true'
+        with:
+          ref: ${{ matrix.tag }}
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.need_arm == 'true' || steps.check.outputs.need_x64 == 'true'
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.check.outputs.need_arm == 'true' || steps.check.outputs.need_x64 == 'true'
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Install frontend dependencies
+        if: steps.check.outputs.need_arm == 'true' || steps.check.outputs.need_x64 == 'true'
+        run: npm ci
+      - name: Build & upload macOS (Apple Silicon)
+        if: steps.check.outputs.need_arm == 'true'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ matrix.tag }}
+          releaseName: "Clash Verge Purity ${{ matrix.tag }}"
+          releaseDraft: true
+          prerelease: false
+          args: --target aarch64-apple-darwin
+      - name: Build & upload macOS (Intel)
+        if: steps.check.outputs.need_x64 == 'true'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ matrix.tag }}
+          releaseName: "Clash Verge Purity ${{ matrix.tag }}"
+          releaseDraft: true
+          prerelease: false
+          args: --target x86_64-apple-darwin
+
+  publish-historical-releases:
+    needs: [build-missing-macos]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Fill changelogs & publish v0.1.0-alpha.1 ~ v0.2.3 (keep v0.2.4 as Latest)
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const { owner, repo } = context.repo;
+            const md = fs.existsSync('CHANGELOG.md') ? fs.readFileSync('CHANGELOG.md', 'utf8') : '';
+            const lines = md.split(/\r?\n/);
+
+            function extractNotes(tag) {
+              const headerPrefix = `## [${tag}]`;
+              const startIdx = lines.findIndex((line) => line.startsWith(headerPrefix));
+              if (startIdx === -1) return '';
+              let endIdx = lines.length;
+              for (let i = startIdx + 1; i < lines.length; i++) {
+                if (lines[i].startsWith('## [')) {
+                  endIdx = i;
+                  break;
+                }
+              }
+              return lines.slice(startIdx + 1, endIdx).join('\n').trim();
+            }
+
+            const installFooter = [
+              '',
+              '---',
+              '### 安装包说明',
+              '- **macOS (Apple Silicon M1–M4)**：`*_aarch64.dmg`',
+              '- **macOS (Intel)**：`*_x64.dmg`',
+              '- **Windows**：`*_x64-setup.exe`（NSIS 中文安装程序）或 `*_x64_en-US.msi`',
+              '',
+              '> macOS 首次打开如提示「已损坏」，拖入「应用程序」后在终端运行：`xattr -cr "/Applications/Clash Verge Purity.app"`',
+            ].join('\n');
+
+            const releases = await github.rest.repos.listReleases({ owner, repo, per_page: 50 });
+            const historicalTags = ['v0.1.0-alpha.1', 'v0.2.0', 'v0.2.1', 'v0.2.2', 'v0.2.3'];
+
+            for (const tag of historicalTags) {
+              const rel = releases.data.find((r) => r.tag_name === tag);
+              if (!rel) {
+                console.log(`Skipping ${tag}: no release found`);
+                continue;
+              }
+              const notes = extractNotes(tag) || `Clash Verge Purity ${tag}`;
+              const body = `${notes}\n${installFooter}`;
+              await github.rest.repos.updateRelease({
+                owner,
+                repo,
+                release_id: rel.id,
+                name: `Clash Verge Purity ${tag}`,
+                body,
+                draft: false,
+                prerelease: tag.includes('-'),
+                make_latest: 'false',
+              });
+              console.log(`Published ${tag} (id=${rel.id}, assets=${(rel.assets || []).length})`);
+            }
+
+            // 确保 v0.2.4 依然稳居 Latest 绿色标
+            const latestRel = releases.data.find((r) => r.tag_name === 'v0.2.4');
+            if (latestRel) {
+              await github.rest.repos.updateRelease({
+                owner,
+                repo,
+                release_id: latestRel.id,
+                make_latest: 'true',
+              });
+              console.log('Confirmed v0.2.4 remains Latest');
+            }
