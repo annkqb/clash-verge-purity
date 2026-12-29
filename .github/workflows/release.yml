@@ -39,7 +39,82 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "Clash Verge Purity ${{ github.ref_name }}"
-          releaseBody: "macOS (Apple Silicon / Intel `.dmg`) 与 Windows (`.exe` / `.msi`) 自动构建安装包。"
+          releaseBody: "构建上传中，三端产物完成后将自动写入更新日志并发布为 Latest..."
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+  publish-release:
+    needs: publish-tauri
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract changelog & publish GitHub Release
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const tag = context.ref.replace('refs/tags/', '');
+            const { owner, repo } = context.repo;
+
+            let notes = '';
+            if (fs.existsSync('CHANGELOG.md')) {
+              const md = fs.readFileSync('CHANGELOG.md', 'utf8');
+              const lines = md.split(/\r?\n/);
+              const headerPrefix = `## [${tag}]`;
+              const startIdx = lines.findIndex((line) => line.startsWith(headerPrefix));
+              if (startIdx !== -1) {
+                let endIdx = lines.length;
+                for (let i = startIdx + 1; i < lines.length; i++) {
+                  if (lines[i].startsWith('## [')) {
+                    endIdx = i;
+                    break;
+                  }
+                }
+                notes = lines.slice(startIdx + 1, endIdx).join('\n').trim();
+              }
+            }
+
+            if (!notes) {
+              try {
+                const gen = await github.rest.repos.generateReleaseNotes({
+                  owner,
+                  repo,
+                  tag_name: tag,
+                });
+                notes = gen.data.body;
+              } catch (_) {
+                notes = '详见提交记录。';
+              }
+            }
+
+            const installFooter = [
+              '',
+              '---',
+              '### 安装包说明',
+              '- **macOS (Apple Silicon M1–M4)**：`*_aarch64.dmg`',
+              '- **macOS (Intel)**：`*_x64.dmg`',
+              '- **Windows**：`*_x64-setup.exe`（NSIS 中文安装程序）或 `*_x64_en-US.msi`',
+              '',
+              '> macOS 首次打开如提示「已损坏」，拖入「应用程序」后在终端运行：`xattr -cr "/Applications/Clash Verge Purity.app"`',
+            ].join('\n');
+
+            const body = `${notes}\n${installFooter}`;
+
+            const releases = await github.rest.repos.listReleases({ owner, repo, per_page: 20 });
+            const target = releases.data.find((r) => r.tag_name === tag);
+            if (!target) {
+              throw new Error(`未找到 tag=${tag} 对应的 Release 草稿`);
+            }
+
+            await github.rest.repos.updateRelease({
+              owner,
+              repo,
+              release_id: target.id,
+              name: `Clash Verge Purity ${tag}`,
+              body,
+              draft: false,
+              prerelease: tag.includes('-'),
+              make_latest: tag.includes('-') ? 'false' : 'true',
+            });
+            console.log(`Published release ${tag} (id=${target.id}) as Latest!`);
