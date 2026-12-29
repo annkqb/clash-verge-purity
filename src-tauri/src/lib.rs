@@ -78,35 +78,56 @@ async fn check_github_update() -> UpdateInfo {
     };
 
     let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(6))
         .user_agent("clash-verge-purity")
         .build()
     else {
         return info;
     };
 
-    let Ok(resp) = client.get(GITHUB_LATEST_API).send().await else {
-        return info;
-    };
-    if !resp.status().is_success() {
-        return info;
+    // 1. 优先用 releases/latest 跳转 URL 解析最新 tag（无 GitHub API 60 次/小时限流）
+    let latest_web = format!("{GITHUB_REPO_URL}/releases/latest");
+    let mut found_tag: Option<(String, String)> = None;
+    if let Ok(resp) = client.head(&latest_web).send().await {
+        let final_url = resp.url().as_str().to_string();
+        if let Some(pos) = final_url.find("/releases/tag/") {
+            let tag = final_url[pos + "/releases/tag/".len()..]
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !tag.is_empty() {
+                found_tag = Some((tag, final_url));
+            }
+        }
     }
-    let Ok(json) = resp.json::<serde_json::Value>().await else {
-        return info;
-    };
-    let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) else {
-        return info;
-    };
 
-    info.latest_version = Some(tag.to_string());
-    if let (Some(cur_v), Some(lat_v)) = (parse_semver(&current), parse_semver(tag)) {
-        if lat_v > cur_v {
-            info.has_update = true;
-            info.target_url = json
-                .get("html_url")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("{GITHUB_REPO_URL}/releases/latest"));
+    // 2. 回退到 GitHub REST API
+    if found_tag.is_none() {
+        if let Ok(resp) = client.get(GITHUB_LATEST_API).send().await {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    if let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) {
+                        let url = json
+                            .get("html_url")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| format!("{GITHUB_REPO_URL}/releases/latest"));
+                        found_tag = Some((tag.to_string(), url));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((tag, url)) = found_tag {
+        info.latest_version = Some(tag.clone());
+        if let (Some(cur_v), Some(lat_v)) = (parse_semver(&current), parse_semver(&tag)) {
+            if lat_v > cur_v {
+                info.has_update = true;
+                info.target_url = url;
+            }
         }
     }
     info

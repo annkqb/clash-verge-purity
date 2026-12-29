@@ -2,6 +2,14 @@
 
 所有重要变更都会记录在此文件中，并在打标签发布时由 GitHub Actions 自动同步到对应的 GitHub Release 说明中。
 
+## [v0.2.3] - 2026-12-29
+
+### Windows 关键修复与优化
+- **彻底修复 Windows 提示「已有检测任务正在运行中」卡死问题**：将跨进程任务锁 `RunLockGuard` 升级为操作系统内核级独占锁（Windows `LockFileEx` / macOS `flock`）。进程退出、崩溃或强制关闭时由内核 0 毫秒自动释放，不再因残留 `running.lock` 锁死 2 小时。
+- **加固 Windows 配置文件写入**：写入 `profiles.yaml` 与 `clash-verge.yaml` 时增加句柄占用回退逻辑，避免被杀毒软件或 Clash Verge 短暂占用导致重命名失败。
+- **优化 Windows 窗口默认尺寸**：调整默认窗口至 `496 × 670`，单屏展示无多余滚动条。
+- **升级版本更新检测机制**：优先通过 `releases/latest` 跳转解析最新版本，彻底规避共享代理 IP 触发 GitHub API 60 次/小时限流的问题。
+
 ## [v0.2.2] - 2026-12-29
 
 ### 发布与文档优化

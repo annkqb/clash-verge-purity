@@ -154,6 +154,17 @@ pub fn set_profile_name_in_yaml(text: &str, target_uid: &str, new_name: &str) ->
     Ok(out)
 }
 
+fn atomic_write_file(dest: &Path, content: &str) -> Result<()> {
+    let tmp = dest.with_extension("yaml.purity.tmp");
+    fs::write(&tmp, content)?;
+    if fs::rename(&tmp, dest).is_err() {
+        // Windows 上若杀软或 Clash Verge 短暂占用句柄导致 rename 失败，回退为原地覆写
+        let _ = fs::remove_file(&tmp);
+        fs::write(dest, content)?;
+    }
+    Ok(())
+}
+
 /// 更新 Clash Verge Rev 订阅列表中指定订阅的显示名称（自动去重历史后缀，传 None 则还原为干净原名）
 pub fn update_profile_display_name(target_uid: &str, check_suffix: Option<&str>) -> Result<String> {
     let data_dir = verge_data_dir()?;
@@ -178,9 +189,7 @@ pub fn update_profile_display_name(target_uid: &str, check_suffix: Option<&str>)
     };
 
     let updated = set_profile_name_in_yaml(&raw_text, target_uid, &next_name)?;
-    let tmp = profiles_yaml.with_extension("yaml.purity.tmp");
-    fs::write(&tmp, &updated)?;
-    fs::rename(&tmp, &profiles_yaml)?;
+    atomic_write_file(&profiles_yaml, &updated)?;
     Ok(next_name)
 }
 
@@ -759,9 +768,7 @@ pub fn update_runtime_yaml(
     }
 
     let serialized = serde_yaml::to_string(&doc)?;
-    let tmp = runtime_yaml.with_extension("yaml.purity.tmp");
-    fs::write(&tmp, &serialized)?;
-    fs::rename(&tmp, runtime_yaml)?;
+    atomic_write_file(runtime_yaml, &serialized)?;
     Ok((serialized, rename_map))
 }
 

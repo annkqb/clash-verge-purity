@@ -1,10 +1,9 @@
 use anyhow::{anyhow, Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
 
 use crate::sensitive;
 
@@ -186,42 +185,43 @@ pub fn append_log(message: &str) {
     }
 }
 
-/// 跨进程防双开文件锁（防止手动检测与定时任务并发重载 Mihomo）
+/// 跨进程防双开文件锁（采用操作系统内核级独占锁：Windows LockFileEx / macOS flock）
+/// 即使进程崩溃或被强制结束，操作系统也会在 0 毫秒内自动释放锁，彻底杜绝残留 running.lock 卡死
 pub struct RunLockGuard {
-    path: PathBuf,
+    _file: File,
 }
 
 impl RunLockGuard {
     pub fn acquire() -> Result<Self> {
         let dir = app_data_dir()?;
-        let path = dir.join("running.lock");
-
-        // 清理超过 2 小时的陈旧锁（例如极端断电残留）
-        if let Ok(meta) = fs::metadata(&path) {
-            if let Ok(modified) = meta.modified() {
-                if SystemTime::now()
-                    .duration_since(modified)
-                    .unwrap_or(Duration::ZERO)
-                    > Duration::from_secs(7200)
-                {
-                    let _ = fs::remove_file(&path);
-                }
-            }
-        }
-
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut f) => {
-                let _ = writeln!(f, "pid={}", std::process::id());
-                Ok(Self { path })
-            }
-            Err(_) => Err(anyhow!("已有检测任务正在运行中，请等待其完成")),
-        }
+        Self::acquire_in(&dir)
     }
-}
 
-impl Drop for RunLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+    pub fn acquire_in(dir: &std::path::Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join("running.lock");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("无法打开任务锁文件: {}", path.display()))?;
+
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.set_len(0);
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = writeln!(file, "pid={}", std::process::id());
+                let _ = file.flush();
+                Ok(Self { _file: file })
+            }
+            Err(TryLockError::WouldBlock) => {
+                Err(anyhow!("已有检测任务正在运行中，请等待其完成"))
+            }
+            Err(TryLockError::Error(e)) => {
+                Err(anyhow!("获取任务锁失败: {e}"))
+            }
+        }
     }
 }
 
@@ -236,5 +236,20 @@ mod tests {
         assert_eq!(val["source"], "ippure");
         assert_eq!(val["schedule_period"], "every_3_days");
         assert_eq!(val["block_sensitive"], false);
+    }
+
+    #[test]
+    fn test_run_lock_guard_acquires_blocks_and_releases() {
+        let tmp = std::env::temp_dir().join(format!("purity_lock_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        {
+            let _g1 = RunLockGuard::acquire_in(&tmp).expect("first lock should succeed");
+            let g2 = RunLockGuard::acquire_in(&tmp);
+            assert!(g2.is_err(), "second lock while held should fail");
+        }
+        // 释放后应立即可以重新获取，不留死锁
+        let _g3 = RunLockGuard::acquire_in(&tmp).expect("re-acquire after drop should succeed");
+        drop(_g3);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
