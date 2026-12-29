@@ -3,7 +3,21 @@ use reqwest::{Client, Proxy};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::checker::country::infer_expected_country_code;
 use crate::checker::format::SourceCheckResult;
+
+fn re_loc() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?s)<div class="line line-loc">.*?<div class="content"[^>]*>(.*?)</div>"#)
+            .unwrap()
+    })
+}
+
+fn re_html_tags() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap())
+}
 
 fn re_ip() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -135,11 +149,19 @@ pub async fn check_ping0(proxy_url: &str, timeout_secs: u64) -> SourceCheckResul
             }
         });
 
+    let country_code = re_loc()
+        .captures(&html)
+        .and_then(|c| c.get(1))
+        .and_then(|m| {
+            let plain = re_html_tags().replace_all(m.as_str(), " ");
+            infer_expected_country_code(&plain)
+        });
+
     if score.is_some() {
         SourceCheckResult {
             success: true,
             ip,
-            country_code: None,
+            country_code,
             score,
             is_residential,
             is_broadcast,

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
-type SourceMode = "ippure" | "both";
+type SourceMode = "ippure" | "ping0" | "both";
 type SchedulePeriod = "daily" | "every_3_days" | "weekly";
 
 interface AppSettings {
@@ -14,14 +14,25 @@ interface AppSettings {
   blocked_groups: string[];
 }
 
+interface ProfileSummary {
+  uid: string;
+  name: string;
+  updated: number;
+  is_active: boolean;
+  node_count: number;
+  has_backup: boolean;
+}
+
 interface VergeStatus {
   installed: boolean;
   clash_running: boolean;
   controller_enabled: boolean;
   controller_connected: boolean;
   api_url: string;
+  active_uid: string;
   profile_name: string;
   node_count: number;
+  profiles: ProfileSummary[];
   message: string;
 }
 
@@ -52,6 +63,47 @@ interface ProgressEvent {
   stage: string;
 }
 
+interface UpdateInfo {
+  current_version: string;
+  latest_version: string | null;
+  has_update: boolean;
+  repo_url: string;
+  target_url: string;
+}
+
+const STAT_META = [
+  {
+    key: "residential_native" as const,
+    label: "🟢 住宅原生",
+    tipTitle: "🟢 住宅原生（Clash 显示：🟢住宅原生）",
+    tipDesc: "全能首选 · 真家宽且归属地一致，AI / 社媒 / 流媒体全稳",
+  },
+  {
+    key: "residential_broadcast" as const,
+    label: "🟡 住宅广播",
+    tipTitle: "🟡 住宅广播（Clash 显示：🟡注册养号）",
+    tipDesc: "AI / 社媒抗风控 · 民用宽带段更抗风控，部分流媒体可能地区漂移",
+  },
+  {
+    key: "datacenter_native" as const,
+    label: "🟠 机房原生",
+    tipTitle: "🟠 机房原生（Clash 显示：🟠只流媒体）",
+    tipDesc: "看剧解锁稳 · 归属地一致且速度稳，但机房段易被 AI/平台风控弹盾",
+  },
+  {
+    key: "datacenter_broadcast" as const,
+    label: "🔴 机房广播",
+    tipTitle: "🔴 机房广播（Clash 显示：🔴机房广播）",
+    tipDesc: "普通兜底 · 适合下载或普通浏览，不建议登录重要账号",
+  },
+  {
+    key: "timeout" as const,
+    label: "⚪ 超时",
+    tipTitle: "⚪ 超时（Clash 显示：⚪超时）",
+    tipDesc: "节点无响应、测速超时或被测速网站风控拦截",
+  },
+];
+
 function formatDuration(secs: number): string {
   if (secs < 60) return `${secs} 秒`;
   const m = Math.floor(secs / 60);
@@ -59,12 +111,10 @@ function formatDuration(secs: number): string {
   return s > 0 ? `${m} 分 ${s} 秒` : `${m} 分钟`;
 }
 
-/** 自动格式化 HH:mm：连续输入数字如 0530 自动变为 05:30，退格可顺畅删改 */
 function formatTimeInput(raw: string, prev: string): string {
   const digits = raw.replace(/\D/g, "").slice(0, 4);
   if (digits.length === 0) return "";
   if (digits.length <= 2) {
-    // 如果用户刚从 "05:" 退格成 "05"，保持 "05" 不强行加冒号
     if (prev.length > raw.length) return digits;
     return digits;
   }
@@ -73,16 +123,21 @@ function formatTimeInput(raw: string, prev: string): string {
 
 export default function App() {
   const [status, setStatus] = useState<VergeStatus | null>(null);
+  const [selectedUid, setSelectedUid] = useState<string>("");
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [report, setReport] = useState<LastReport | null>(null);
   const [groups, setGroups] = useState<SensitiveGroup[]>([]);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
 
   const [checking, setChecking] = useState(false);
   const [progress, setProgress] = useState<ProgressEvent | null>(null);
   const [toast, setToast] = useState<{ text: string; kind: "info" | "ok" | "err" } | null>(null);
   const [pendingRestart, setPendingRestart] = useState(false);
 
-  // 纯直接输入 HH:mm（自动插入冒号，无预设下拉栏）
+  // 简报 5 格卡片悬停提示
+  const [hoveredStat, setHoveredStat] = useState<number | null>(null);
+
+  // 纯直接输入 HH:mm（自动插入冒号）
   const [timeInput, setTimeInput] = useState("04:00");
 
   // 18 组敏感服务多选下拉栏状态
@@ -97,6 +152,10 @@ export default function App() {
     try {
       const s = await invoke<VergeStatus>("get_status");
       setStatus(s);
+      setSelectedUid((prev) => {
+        if (prev && s.profiles.some((p) => p.uid === prev)) return prev;
+        return s.active_uid || s.profiles[0]?.uid || "";
+      });
       if (s.controller_connected) {
         setPendingRestart(false);
       }
@@ -108,15 +167,27 @@ export default function App() {
   useEffect(() => {
     (async () => {
       await refreshStatus();
-      const [cfg, rep, grps] = await Promise.all([
+      const [cfg, rep, grps, ver] = await Promise.all([
         invoke<AppSettings>("get_settings"),
         invoke<LastReport | null>("get_last_report"),
         invoke<SensitiveGroup[]>("get_sensitive_groups"),
+        invoke<string>("get_app_version"),
       ]);
       setSettings(cfg);
       setTimeInput(cfg.schedule_time);
       setReport(rep);
       setGroups(grps);
+      setUpdateInfo({
+        current_version: ver,
+        latest_version: null,
+        has_update: false,
+        repo_url: "https://github.com/annkqb/clash-verge-purity",
+        target_url: "https://github.com/annkqb/clash-verge-purity",
+      });
+      // 启动异步检查 GitHub 最新版本
+      invoke<UpdateInfo>("check_github_update")
+        .then((u) => setUpdateInfo(u))
+        .catch(() => {});
     })();
 
     const unlistenProgress = listen<ProgressEvent>("check-progress", (event) => {
@@ -132,7 +203,6 @@ export default function App() {
     };
   }, [refreshStatus, showToast]);
 
-  // 点击外部自动收起敏感服务下拉栏
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
       if (groupsBoxRef.current && !groupsBoxRef.current.contains(e.target as Node)) {
@@ -142,6 +212,11 @@ export default function App() {
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
   }, []);
+
+  const selectedProfile = useMemo(
+    () => status?.profiles.find((p) => p.uid === selectedUid) ?? null,
+    [status, selectedUid],
+  );
 
   const persistSettings = useCallback(
     async (next: AppSettings, silent = false) => {
@@ -205,16 +280,21 @@ export default function App() {
     setChecking(true);
     setProgress({
       done: 0,
-      total: status?.node_count ?? 0,
+      total: selectedProfile?.node_count ?? status?.node_count ?? 0,
       current_node: "正在准备隔离测速通道...",
       last_tag: "",
       stage: "preparing",
     });
     setToast(null);
     try {
-      const rep = await invoke<LastReport>("start_check");
+      const rep = await invoke<LastReport>("start_check", {
+        profileUid: selectedUid || null,
+      });
       setReport(rep);
-      showToast(`检测完成并已自动同步至 Clash Verge（共 ${rep.total} 节点）`, "ok");
+      const syncHint = selectedProfile?.is_active
+        ? `检测完成并已自动同步至 Clash Verge（${rep.profile_name}，共 ${rep.total} 节点）`
+        : `「${rep.profile_name}」检测完成（共 ${rep.total} 节点），已在扩展脚本就绪，切过去即可查看`;
+      showToast(syncHint, "ok");
     } catch (e) {
       showToast(String(e), "err");
     } finally {
@@ -236,12 +316,42 @@ export default function App() {
   const handleClearTags = async () => {
     if (checking) return;
     try {
-      const msg = await invoke<string>("clear_tags");
+      const msg = await invoke<string>("clear_tags", {
+        profileUid: selectedUid || null,
+      });
       showToast(msg, "ok");
       await refreshStatus();
     } catch (e) {
       showToast(String(e), "err");
     }
+  };
+
+  const handleRestoreTags = async () => {
+    if (checking) return;
+    try {
+      const msg = await invoke<string>("restore_tags", {
+        profileUid: selectedUid || null,
+      });
+      showToast(msg, "ok");
+      await refreshStatus();
+    } catch (e) {
+      showToast(String(e), "err");
+    }
+  };
+
+  // IPPure / Ping0 独立勾选框（可单选其一，也可全选；至少保留勾选 1 个）
+  const toggleSource = (which: "ippure" | "ping0") => {
+    if (!settings) return;
+    const hasIp = settings.source === "ippure" || settings.source === "both";
+    const hasP0 = settings.source === "ping0" || settings.source === "both";
+    const nextIp = which === "ippure" ? !hasIp : hasIp;
+    const nextP0 = which === "ping0" ? !hasP0 : hasP0;
+    if (!nextIp && !nextP0) {
+      showToast("至少需要保留勾选一个测速源", "info");
+      return;
+    }
+    const nextMode: SourceMode = nextIp && nextP0 ? "both" : nextIp ? "ippure" : "ping0";
+    void persistSettings({ ...settings, source: nextMode }, true);
   };
 
   const commitTime = async (val: string) => {
@@ -313,9 +423,12 @@ export default function App() {
       ? Math.min(100, Math.round((progress.done / progress.total) * 100))
       : 0;
 
+  const ippureChecked = settings?.source === "ippure" || settings?.source === "both";
+  const ping0Checked = settings?.source === "ping0" || settings?.source === "both";
+
   return (
     <main className="app-shell">
-      {/* 1. 顶部 Clash Verge 状态卡片 */}
+      {/* 1. 顶部 Clash Verge 状态栏 + 从新到旧订阅选择栏 */}
       <section className="card status-card">
         <div className="status-row">
           <div className="status-left">
@@ -329,20 +442,37 @@ export default function App() {
               }`}
             />
             <span className="status-text">
-              {status ? status.message : "正在检测 Clash Verge Rev 状态..."}
+              {status ? status.message : "正在检测 Clash Verge Rev..."}
             </span>
           </div>
-          <button
-            className="icon-btn"
-            title="刷新状态"
-            onClick={() => void refreshStatus()}
-            disabled={checking}
-          >
-            ↻
-          </button>
+
+          <div className="status-right">
+            {status && status.profiles.length > 0 && (
+              <select
+                className="select-input profile-select"
+                disabled={checking}
+                value={selectedUid}
+                onChange={(e) => setSelectedUid(e.target.value)}
+                title="选择要检测的订阅（按更新时间从新到旧排序，可在不中断当前订阅的前提下检测其他订阅）"
+              >
+                {status.profiles.map((p) => (
+                  <option key={p.uid} value={p.uid}>
+                    {p.name} ({p.node_count}){p.is_active ? " · 当前" : ""}
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              className="icon-btn"
+              title="刷新状态"
+              onClick={() => void refreshStatus()}
+              disabled={checking}
+            >
+              ↻
+            </button>
+          </div>
         </div>
 
-        {/* 未运行 Clash Verge Rev */}
         {status && status.installed && !status.clash_running && (
           <div className="action-banner">
             <button className="btn btn-secondary btn-sm" onClick={() => void handleLaunchVerge()}>
@@ -351,7 +481,6 @@ export default function App() {
           </div>
         )}
 
-        {/* 运行中但未开启外部控制器 */}
         {status && status.clash_running && !status.controller_connected && !pendingRestart && (
           <div className="action-banner">
             <button
@@ -363,7 +492,6 @@ export default function App() {
           </div>
         )}
 
-        {/* 轻确认自动重启提示 */}
         {pendingRestart && !status?.controller_connected && (
           <div className="confirm-bar">
             <span>配置已写入，是否立即重启 Clash Verge 生效？（约断网 2 秒）</span>
@@ -374,23 +502,38 @@ export default function App() {
         )}
       </section>
 
-      {/* 2. 核心操作区（默认一律全量检测） */}
+      {/* 2. 核心操作区：立即检测 + 清除标签 + 恢复标签 */}
       <section className="card">
         {!checking ? (
           <div className="action-row">
             <button
               className="btn btn-primary btn-grow"
-              disabled={!status?.controller_connected}
+              disabled={!status?.controller_connected || !selectedProfile}
               onClick={() => void handleStartCheck()}
             >
-              立即检测并同步到 Clash
+              {selectedProfile && !selectedProfile.is_active
+                ? `检测「${selectedProfile.name}」并同步`
+                : "立即检测并同步到 Clash"}
             </button>
             <button
-              className="btn btn-ghost"
-              disabled={!status?.controller_connected}
+              className="btn btn-ghost btn-compact"
+              disabled={!status?.controller_connected || !selectedProfile}
               onClick={() => void handleClearTags()}
+              title="清除所选订阅的节点标签（本地会自动保留备份）"
             >
               清除标签
+            </button>
+            <button
+              className="btn btn-ghost btn-compact"
+              disabled={!status?.controller_connected || !selectedProfile?.has_backup}
+              onClick={() => void handleRestoreTags()}
+              title={
+                selectedProfile?.has_backup
+                  ? "从本地备份一键恢复上次测好的节点标签"
+                  : "当前订阅暂无可恢复的本地备份"
+              }
+            >
+              恢复标签
             </button>
           </div>
         ) : (
@@ -416,36 +559,52 @@ export default function App() {
         )}
       </section>
 
-      {/* 3. 上次检测简报（5 格客观属性统计，不含假地区） */}
-      <section className="card">
+      {/* 3. 上次检测简报（5 格统计，悬停看场景区分 + 底部 2 行紧凑格式/球色图例） */}
+      <section className="card report-card">
         <div className="card-head">
-          <span className="card-title">上次检测简报</span>
+          <span className="card-title">
+            上次检测简报{report?.profile_name ? ` · ${report.profile_name}` : ""}
+          </span>
           <span className="card-meta">
             {report
               ? `${report.finished_at} · 耗时 ${formatDuration(report.duration_secs)}`
               : "暂无记录"}
           </span>
         </div>
+
         <div className="stats-grid">
-          <div className="stat-item">
-            <div className="stat-num">{report?.residential_native ?? "—"}</div>
-            <div className="stat-label">🟢 住宅原生</div>
+          {STAT_META.map((item, idx) => (
+            <div
+              key={item.key}
+              className="stat-item"
+              onMouseEnter={() => setHoveredStat(idx)}
+              onMouseLeave={() => setHoveredStat(null)}
+            >
+              <div className="stat-num">{report ? report[item.key] : "—"}</div>
+              <div className="stat-label">{item.label}</div>
+
+              {hoveredStat === idx && (
+                <div
+                  className={`stat-tooltip ${
+                    idx === 0 ? "tip-left" : idx === 4 ? "tip-right" : "tip-center"
+                  }`}
+                >
+                  <div className="tip-title">{item.tipTitle}</div>
+                  <div className="tip-desc">{item.tipDesc}</div>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+
+        <div className="legend-inline">
+          <div className="legend-line">
+            <span className="legend-key">格式</span>
+            <span>原名 |✓或落地|分数|场景（单源 1 球 / 双源前 IPPure 后 Ping0，悬停上方看区别）</span>
           </div>
-          <div className="stat-item">
-            <div className="stat-num">{report?.residential_broadcast ?? "—"}</div>
-            <div className="stat-label">🟡 住宅广播</div>
-          </div>
-          <div className="stat-item">
-            <div className="stat-num">{report?.datacenter_native ?? "—"}</div>
-            <div className="stat-label">🟠 机房原生</div>
-          </div>
-          <div className="stat-item">
-            <div className="stat-num">{report?.datacenter_broadcast ?? "—"}</div>
-            <div className="stat-label">🔴 机房广播</div>
-          </div>
-          <div className="stat-item">
-            <div className="stat-num">{report?.timeout ?? "—"}</div>
-            <div className="stat-label">⚪ 超时</div>
+          <div className="legend-line">
+            <span className="legend-key">球色</span>
+            <span>🔵0-15 极纯 · 🟢16-30 纯净 · 🟡31-50 一般 · 🟠51-70 偏脏 · 🔴71+ 高危 · ⚪✕失败</span>
           </div>
         </div>
       </section>
@@ -453,35 +612,34 @@ export default function App() {
       {/* 4. 极简设置区 */}
       {settings && (
         <section className="card settings-card">
-          {/* 测速源下拉栏：仅 IPPure 极速在第一项且默认 */}
+          {/* 测速源：IPPure 与 Ping0 双勾选框（去掉重复说明文字） */}
           <div className="setting-row">
-            <div className="setting-info">
-              <div className="setting-label">测速源</div>
-              <div className="setting-hint">
-                {settings.source === "ippure"
-                  ? "单球极速（例：|✓|🔵4|🟢住宅原生）"
-                  : "双球对照（例：|✓|🔵4 🔵10|🟢住宅原生）"}
-              </div>
+            <div className="setting-label">测速源</div>
+            <div className="source-checks">
+              <label className="source-check">
+                <input
+                  type="checkbox"
+                  disabled={checking}
+                  checked={ippureChecked}
+                  onChange={() => toggleSource("ippure")}
+                />
+                <span>IPPure</span>
+              </label>
+              <label className="source-check">
+                <input
+                  type="checkbox"
+                  disabled={checking}
+                  checked={ping0Checked}
+                  onChange={() => toggleSource("ping0")}
+                />
+                <span>Ping0</span>
+              </label>
             </div>
-            <select
-              className="select-input"
-              disabled={checking}
-              value={settings.source}
-              onChange={(e) =>
-                void persistSettings({
-                  ...settings,
-                  source: e.target.value as SourceMode,
-                })
-              }
-            >
-              <option value="ippure">仅 IPPure 极速</option>
-              <option value="both">IPPure + Ping0 双源</option>
-            </select>
           </div>
 
           <div className="divider" />
 
-          {/* 定时自动检测（平时 0 常驻，系统原生定时唤醒） */}
+          {/* 定时自动检测 */}
           <div className="setting-row">
             <div className="setting-info">
               <div className="setting-label">定时自动检测</div>
@@ -521,7 +679,6 @@ export default function App() {
                 <option value="weekly">每一周</option>
               </select>
 
-              {/* 纯直接输入 HH:mm（输入 0530 自动变为 05:30，无多余下拉栏） */}
               <input
                 className="text-input time-input"
                 type="text"
@@ -551,7 +708,7 @@ export default function App() {
 
           <div className="divider" />
 
-          {/* 防风控：独立端口隔离始终开启 + 可选敏感服务禁网多选下拉栏（默认关） */}
+          {/* 防风控保护 */}
           <div className="setting-row">
             <div className="setting-info">
               <div className="setting-label">测速时禁止敏感应用联网</div>
@@ -657,7 +814,24 @@ export default function App() {
       {toast && <div className={`toast toast-${toast.kind}`}>{toast.text}</div>}
 
       <footer className="app-footer">
-        <span>v0.1.0</span>
+        <button
+          type="button"
+          className={`footer-link version-link ${updateInfo?.has_update ? "has-update" : ""}`}
+          onClick={() =>
+            void invoke("open_external_url", {
+              url: updateInfo?.target_url ?? "https://github.com/annkqb/clash-verge-purity",
+            })
+          }
+          title={
+            updateInfo?.has_update
+              ? `发现新版本 ${updateInfo.latest_version}，点击前往 GitHub 下载`
+              : "点击前往 GitHub 仓库"
+          }
+        >
+          v{updateInfo?.current_version ?? "0.2.0"}
+          {updateInfo?.has_update ? "（可更新）" : ""}
+        </button>
+
         <button
           type="button"
           className="footer-link"

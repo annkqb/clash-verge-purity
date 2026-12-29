@@ -6,13 +6,14 @@ pub mod scheduler;
 pub mod sensitive;
 pub mod verge;
 
+use serde::Serialize;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
-use crate::checker::{clear_all_tags, run_full_check, ProgressEvent};
+use crate::checker::{clear_all_tags, restore_saved_tags, run_full_check, ProgressEvent};
 use crate::config::{
     app_data_dir, append_log, load_last_report, load_settings, save_settings, AppSettings,
     LastReport,
@@ -24,6 +25,9 @@ use crate::verge::{
     enable_external_controller, inspect_status, launch_clash_verge, restart_clash_verge,
     VergeStatus,
 };
+
+const GITHUB_REPO_URL: &str = "https://github.com/annkqb/clash-verge-purity";
+const GITHUB_LATEST_API: &str = "https://api.github.com/repos/annkqb/clash-verge-purity/releases/latest";
 
 pub struct RunnerState {
     pub is_running: Arc<AtomicBool>,
@@ -37,6 +41,104 @@ impl Default for RunnerState {
             cancel_flag: Arc::new(AtomicBool::new(false)),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub has_update: bool,
+    pub repo_url: String,
+    pub target_url: String,
+}
+
+fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
+    let clean = v.trim().trim_start_matches('v').split('-').next()?;
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+#[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+async fn check_github_update() -> UpdateInfo {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let mut info = UpdateInfo {
+        current_version: current.clone(),
+        latest_version: None,
+        has_update: false,
+        repo_url: GITHUB_REPO_URL.to_string(),
+        target_url: GITHUB_REPO_URL.to_string(),
+    };
+
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .user_agent("clash-verge-purity")
+        .build()
+    else {
+        return info;
+    };
+
+    let Ok(resp) = client.get(GITHUB_LATEST_API).send().await else {
+        return info;
+    };
+    if !resp.status().is_success() {
+        return info;
+    }
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return info;
+    };
+    let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) else {
+        return info;
+    };
+
+    info.latest_version = Some(tag.to_string());
+    if let (Some(cur_v), Some(lat_v)) = (parse_semver(&current), parse_semver(tag)) {
+        if lat_v > cur_v {
+            info.has_update = true;
+            info.target_url = json
+                .get("html_url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("{GITHUB_REPO_URL}/releases/latest"));
+        }
+    }
+    info
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if !url.starts_with(GITHUB_REPO_URL) {
+        return Err("不允许打开非仓库链接".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -88,6 +190,7 @@ fn launch_verge() -> Result<(), String> {
 async fn start_check(
     app: AppHandle,
     state: State<'_, RunnerState>,
+    profile_uid: Option<String>,
 ) -> Result<LastReport, String> {
     if state
         .is_running
@@ -101,7 +204,7 @@ async fn start_check(
     let cancel = Arc::clone(&state.cancel_flag);
     let settings = load_settings();
 
-    let result = run_full_check(&settings, cancel, |evt: ProgressEvent| {
+    let result = run_full_check(&settings, profile_uid.as_deref(), cancel, |evt: ProgressEvent| {
         let _ = app.emit("check-progress", evt);
     })
     .await;
@@ -132,11 +235,29 @@ fn stop_check(state: State<'_, RunnerState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn clear_tags(state: State<'_, RunnerState>) -> Result<String, String> {
+async fn clear_tags(
+    state: State<'_, RunnerState>,
+    profile_uid: Option<String>,
+) -> Result<String, String> {
     if state.is_running.load(Ordering::SeqCst) {
         return Err("请先停止正在进行的检测".to_string());
     }
-    clear_all_tags().await.map_err(|e| e.to_string())
+    clear_all_tags(profile_uid.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn restore_tags(
+    state: State<'_, RunnerState>,
+    profile_uid: Option<String>,
+) -> Result<String, String> {
+    if state.is_running.load(Ordering::SeqCst) {
+        return Err("请先停止正在进行的检测".to_string());
+    }
+    restore_saved_tags(profile_uid.as_deref())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -178,7 +299,6 @@ fn open_log_dir() -> Result<(), String> {
 }
 
 /// 无头定时模式（由 macOS launchd / Windows Task Scheduler 拉起 `--scheduled`）
-/// 运行完毕发送系统通知后立即退出，实现平时 0 常驻
 pub fn run_scheduled_cli() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -197,7 +317,7 @@ pub fn run_scheduled_cli() {
             "定时任务触发: {}（共 {} 节点）",
             status.profile_name, status.node_count
         ));
-        match run_full_check(&settings, cancel, |evt| {
+        match run_full_check(&settings, None, cancel, |evt| {
             if evt.stage == "checking" && !evt.last_tag.is_empty() {
                 println!(
                     "[{}/{}] {} {}",
@@ -236,7 +356,6 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<RunnerState>();
                 if state.is_running.load(Ordering::SeqCst) {
-                    // 检测进行中拦截直接关闭：先触发停止并等待还原 Clash 配置后再退出
                     api.prevent_close();
                     state.cancel_flag.store(true, Ordering::SeqCst);
                     let _ = window.emit("closing-restore", true);
@@ -255,6 +374,9 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            get_app_version,
+            check_github_update,
+            open_external_url,
             get_status,
             get_settings,
             update_settings,
@@ -266,6 +388,7 @@ pub fn run() {
             start_check,
             stop_check,
             clear_tags,
+            restore_tags,
             test_notification,
             open_log_dir,
         ])

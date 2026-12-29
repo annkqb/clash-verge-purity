@@ -10,10 +10,12 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::checker::format::{strip_tag, JS_SUFFIX_RE_PATTERN};
+use crate::config::has_tag_backup;
 use crate::mihomo::MihomoClient;
 
 pub const TEST_GROUP_NAME: &str = "__PURITY_CHECKER__";
 pub const TEST_LISTENER_NAME: &str = "purity-checker-in";
+pub const EXT_PROXY_PREFIX: &str = "__purity_ext__";
 
 const MARKER_START: &str = "// === CLASH-VERGE-PURITY AUTO-RENAME START ===";
 const MARKER_END: &str = "// === CLASH-VERGE-PURITY AUTO-RENAME END ===";
@@ -23,6 +25,7 @@ pub struct VergeContext {
     pub data_dir: PathBuf,
     pub profile_uid: String,
     pub profile_name: String,
+    pub is_active: bool,
     pub profile_file: PathBuf,
     pub script_file: Option<PathBuf>,
     pub runtime_yaml: PathBuf,
@@ -33,14 +36,26 @@ pub struct VergeContext {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ProfileSummary {
+    pub uid: String,
+    pub name: String,
+    pub updated: i64,
+    pub is_active: bool,
+    pub node_count: usize,
+    pub has_backup: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct VergeStatus {
     pub installed: bool,
     pub clash_running: bool,
     pub controller_enabled: bool,
     pub controller_connected: bool,
     pub api_url: String,
+    pub active_uid: String,
     pub profile_name: String,
     pub node_count: usize,
+    pub profiles: Vec<ProfileSummary>,
     pub message: String,
 }
 
@@ -91,7 +106,66 @@ pub fn set_yaml_top_level_key(text: &str, key: &str, value: &str) -> String {
     }
 }
 
+/// 列出 Clash Verge Rev 全部订阅（remote/local），按更新时间从新到旧排序
+pub fn list_profiles() -> Vec<ProfileSummary> {
+    let Ok(data_dir) = verge_data_dir() else {
+        return Vec::new();
+    };
+    let profiles_yaml = data_dir.join("profiles.yaml");
+    let profiles_dir = data_dir.join("profiles");
+    let Ok(val) = read_yaml_file(&profiles_yaml) else {
+        return Vec::new();
+    };
+    let current_uid = val.get("current").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(items) = val.get("items").and_then(|v| v.as_sequence()) else {
+        return Vec::new();
+    };
+
+    let mut list: Vec<ProfileSummary> = Vec::new();
+    for item in items {
+        let ptype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if ptype != "remote" && ptype != "local" {
+            continue;
+        }
+        let Some(uid) = item.get("uid").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(file_rel) = item.get("file").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let full_path = profiles_dir.join(file_rel);
+        if !full_path.is_file() {
+            continue;
+        }
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(uid)
+            .to_string();
+        let updated = item.get("updated").and_then(|v| v.as_i64()).unwrap_or(0);
+        let node_count = count_profile_nodes(&full_path);
+
+        list.push(ProfileSummary {
+            uid: uid.to_string(),
+            name,
+            updated,
+            is_active: uid == current_uid,
+            node_count,
+            has_backup: has_tag_backup(uid),
+        });
+    }
+
+    // 按更新时间从新到旧排序
+    list.sort_by(|a, b| b.updated.cmp(&a.updated));
+    list
+}
+
 pub fn discover_context() -> Result<VergeContext> {
+    discover_profile_context(None)
+}
+
+/// 支持读取指定订阅（target_uid）或默认当前激活订阅的上下文
+pub fn discover_profile_context(target_uid: Option<&str>) -> Result<VergeContext> {
     let data_dir = verge_data_dir()?;
     if !data_dir.is_dir() {
         return Err(anyhow!(
@@ -113,29 +187,34 @@ pub fn discover_context() -> Result<VergeContext> {
         .ok_or_else(|| anyhow!("Clash Verge Rev 当前没有激活的订阅"))?
         .to_string();
 
+    let resolved_uid = target_uid
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&current_uid)
+        .to_string();
+
     let items = profiles_val
         .get("items")
         .and_then(|v| v.as_sequence())
         .ok_or_else(|| anyhow!("profiles.yaml 缺少 items 列表"))?;
 
-    let current_item = items
+    let target_item = items
         .iter()
-        .find(|item| item.get("uid").and_then(|v| v.as_str()) == Some(current_uid.as_str()))
-        .ok_or_else(|| anyhow!("找不到当前激活订阅 ({current_uid})"))?;
+        .find(|item| item.get("uid").and_then(|v| v.as_str()) == Some(resolved_uid.as_str()))
+        .ok_or_else(|| anyhow!("找不到指定订阅 ({resolved_uid})"))?;
 
-    let profile_name = current_item
+    let profile_name = target_item
         .get("name")
         .and_then(|v| v.as_str())
-        .unwrap_or(&current_uid)
+        .unwrap_or(&resolved_uid)
         .to_string();
 
-    let profile_rel = current_item
+    let profile_rel = target_item
         .get("file")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("当前订阅缺少 file 字段"))?;
+        .ok_or_else(|| anyhow!("该订阅缺少 file 字段"))?;
     let profile_file = profiles_dir.join(profile_rel);
 
-    let script_uid = current_item
+    let script_uid = target_item
         .get("option")
         .and_then(|o| o.get("script"))
         .and_then(|s| s.as_str());
@@ -192,8 +271,9 @@ pub fn discover_context() -> Result<VergeContext> {
 
     Ok(VergeContext {
         data_dir,
-        profile_uid: current_uid,
+        profile_uid: resolved_uid.clone(),
         profile_name,
+        is_active: resolved_uid == current_uid,
         profile_file,
         script_file,
         runtime_yaml,
@@ -221,13 +301,16 @@ pub async fn inspect_status() -> VergeStatus {
                 controller_enabled: false,
                 controller_connected: false,
                 api_url: "http://127.0.0.1:9097".to_string(),
+                active_uid: String::new(),
                 profile_name: String::new(),
                 node_count: 0,
+                profiles: Vec::new(),
                 message: e.to_string(),
             };
         }
     };
 
+    let profiles = list_profiles();
     let node_count = count_profile_nodes(&ctx.profile_file);
     let proxy_open = port_is_open(ctx.mixed_port);
     let api_ok = match MihomoClient::new(&ctx.api_url, &ctx.secret) {
@@ -237,7 +320,7 @@ pub async fn inspect_status() -> VergeStatus {
 
     let clash_running = api_ok || proxy_open;
     let message = if api_ok {
-        format!("已连接 · {}（{} 节点）", ctx.profile_name, node_count)
+        "已连接".to_string()
     } else if !clash_running {
         "未检测到 Clash Verge Rev 运行".to_string()
     } else if !ctx.controller_enabled_in_verge {
@@ -252,10 +335,23 @@ pub async fn inspect_status() -> VergeStatus {
         controller_enabled: ctx.controller_enabled_in_verge || api_ok,
         controller_connected: api_ok,
         api_url: ctx.api_url,
+        active_uid: ctx.profile_uid,
         profile_name: ctx.profile_name,
         node_count,
+        profiles,
         message,
     }
+}
+
+/// 从已有的订阅扩展脚本中提取 NODE_TAGS 映射（用于清除前自动备份）
+pub fn read_existing_extend_script_tags(script_file: Option<&Path>) -> Option<HashMap<String, String>> {
+    let path = script_file?;
+    let text = fs::read_to_string(path).ok()?;
+    let re = Regex::new(r"(?s)const\s+NODE_TAGS\s*=\s*(\{.*?\});").ok()?;
+    let cap = re.captures(&text)?;
+    let json_str = cap.get(1)?.as_str();
+    let map: HashMap<String, String> = serde_json::from_str(json_str).ok()?;
+    if map.is_empty() { None } else { Some(map) }
 }
 
 /// 一键自动开启外部控制器（采用精准行级替换，绝不破坏用户原有配置格式与注释）
@@ -268,7 +364,6 @@ pub fn enable_external_controller() -> Result<String> {
         return Err(anyhow!("未找到 verge.yaml，请先运行一次 Clash Verge Rev"));
     }
 
-    // 1. 备份并精准行级修改 verge.yaml
     let bak = data_dir.join("verge.yaml.purity.bak");
     if !bak.exists() {
         let _ = fs::copy(&verge_yaml, &bak);
@@ -277,7 +372,6 @@ pub fn enable_external_controller() -> Result<String> {
     let updated_verge = set_yaml_top_level_key(&verge_text, "enable_external_controller", "true");
     fs::write(&verge_yaml, updated_verge)?;
 
-    // 2. 仅当 config.yaml 中 external-controller 缺失或为空时精准写入 127.0.0.1:9097
     if config_yaml.is_file() {
         let cfg_val = read_yaml_file(&config_yaml)?;
         let ec_empty = cfg_val
@@ -300,7 +394,6 @@ pub fn enable_external_controller() -> Result<String> {
     Ok("外部控制器配置已写入，重启 Clash Verge Rev 后即可生效".to_string())
 }
 
-/// 启动 Clash Verge Rev
 pub fn launch_clash_verge() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -335,7 +428,6 @@ pub fn launch_clash_verge() -> Result<()> {
     }
 }
 
-/// 轻确认后重启 Clash Verge Rev 使外部控制器立即生效
 pub fn restart_clash_verge() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -366,11 +458,13 @@ pub fn restart_clash_verge() -> Result<()> {
 
 /// 构造内存中的隔离测试 YAML：
 /// - 保持 mode: rule（绝不切全局！）
+/// - 可传入 extra_proxies（当用户在使用 A 订阅时直接测 B 订阅，将 B 的节点带前缀临时注入内存，完全不影响 A）
 /// - 新增独立策略组 __PURITY_CHECKER__ 与独立本地监听端口
-/// - 可选在顶部直接内联追加解析好的 REJECT 规则（零 rule-providers 路径与超时风险）
+/// - 可选在顶部直接内联追加解析好的 REJECT 规则
 pub fn build_isolated_test_yaml(
     runtime_yaml_text: &str,
-    live_nodes: &[String],
+    test_node_names: &[String],
+    extra_proxies: &[Value],
     temp_port: u16,
     inline_reject_rules: &[String],
 ) -> Result<String> {
@@ -379,13 +473,30 @@ pub fn build_isolated_test_yaml(
         .as_mapping_mut()
         .ok_or_else(|| anyhow!("clash-verge.yaml 顶层结构异常"))?;
 
-    // 1. 保持 rule 分流模式
     map.insert(
         Value::String("mode".to_string()),
         Value::String("rule".to_string()),
     );
 
-    // 2. 添加独立测试策略组 __PURITY_CHECKER__
+    // 若测试非当前激活的 B 订阅，将 B 的节点临时追加到内存 proxies 中
+    if !extra_proxies.is_empty() {
+        let proxies_key = Value::String("proxies".to_string());
+        let proxies = map
+            .entry(proxies_key)
+            .or_insert_with(|| Value::Sequence(Vec::new()));
+        if let Some(seq) = proxies.as_sequence_mut() {
+            seq.retain(|p| {
+                !p.get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|n| n.starts_with(EXT_PROXY_PREFIX))
+                    .unwrap_or(false)
+            });
+            for ep in extra_proxies {
+                seq.push(ep.clone());
+            }
+        }
+    }
+
     let mut test_group = Mapping::new();
     test_group.insert(
         Value::String("name".to_string()),
@@ -395,7 +506,7 @@ pub fn build_isolated_test_yaml(
         Value::String("type".to_string()),
         Value::String("select".to_string()),
     );
-    let proxies_seq: Vec<Value> = live_nodes
+    let proxies_seq: Vec<Value> = test_node_names
         .iter()
         .map(|n| Value::String(n.clone()))
         .collect();
@@ -415,7 +526,6 @@ pub fn build_isolated_test_yaml(
         seq.push(Value::Mapping(test_group));
     }
 
-    // 3. 添加独立测速监听端口 listeners（所有发往此端口的流量直达 __PURITY_CHECKER__，与本机流量 100% 物理隔离）
     let mut listener = Mapping::new();
     listener.insert(
         Value::String("name".to_string()),
@@ -449,7 +559,6 @@ pub fn build_isolated_test_yaml(
         seq.push(Value::Mapping(listener));
     }
 
-    // 4. 若启用了敏感服务禁网，直接把预缓存展开后的内联 REJECT 规则插入 rules 最顶部
     if !inline_reject_rules.is_empty() {
         let rules_key = Value::String("rules".to_string());
         let existing = map
@@ -525,7 +634,6 @@ pub fn write_extend_script(script_file: Option<&Path>, tag_map: &HashMap<String,
     Ok(())
 }
 
-/// 原地更新 clash-verge.yaml 的节点名与策略组引用，同时确保剥离任何临时测试组/监听端口
 pub fn update_runtime_yaml(
     runtime_yaml: &Path,
     tag_map: &HashMap<String, String>,
@@ -534,6 +642,12 @@ pub fn update_runtime_yaml(
     let mut rename_map = HashMap::new();
 
     if let Some(proxies) = doc.get_mut("proxies").and_then(|v| v.as_sequence_mut()) {
+        proxies.retain(|p| {
+            !p.get("name")
+                .and_then(|v| v.as_str())
+                .map(|n| n.starts_with(EXT_PROXY_PREFIX))
+                .unwrap_or(false)
+        });
         for p in proxies.iter_mut() {
             if let Some(m) = p.as_mapping_mut() {
                 let name_key = Value::String("name".to_string());

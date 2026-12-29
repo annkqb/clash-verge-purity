@@ -98,23 +98,25 @@ pub fn clash_scene_label(bucket: ReportBucket) -> &'static str {
     }
 }
 
-/// 生成写入 Clash Verge 的节点后缀：
-/// - 仅 IPPure 极速（默认，单球）： ` |✓|🔵4|🟢住宅原生`
-/// - IPPure + Ping0 双源（双球）： ` |✓|🔵4 🔵10|🟢住宅原生`
 pub fn format_node_tag(
     base_name: &str,
     mode: &SourceMode,
-    ippure: &SourceCheckResult,
+    ippure: Option<&SourceCheckResult>,
     ping0: Option<&SourceCheckResult>,
 ) -> (String, ReportBucket) {
-    let loc = format_location_segment(base_name, ippure.country_code.as_deref());
-    let ip_tok = format_score_token(Some(ippure));
-    let bucket = classify_bucket(ippure, ping0);
+    let actual_cc = ippure
+        .and_then(|r| r.country_code.as_deref())
+        .or_else(|| ping0.and_then(|r| r.country_code.as_deref()));
+    let loc = format_location_segment(base_name, actual_cc);
+    let empty = SourceCheckResult::default();
+    let bucket = classify_bucket(ippure.unwrap_or(&empty), ping0);
     let scene = clash_scene_label(bucket);
 
     let scores = match mode {
-        SourceMode::Ippure => ip_tok,
+        SourceMode::Ippure => format_score_token(ippure),
+        SourceMode::Ping0 => format_score_token(ping0),
         SourceMode::Both => {
+            let ip_tok = format_score_token(ippure);
             let p0_tok = format_score_token(ping0);
             format!("{ip_tok} {p0_tok}")
         }

@@ -12,6 +12,7 @@ use crate::sensitive;
 #[serde(rename_all = "snake_case")]
 pub enum SourceMode {
     Ippure,
+    Ping0,
     Both,
 }
 
@@ -141,6 +142,31 @@ pub fn save_last_report(report: &LastReport) -> Result<()> {
     let json = serde_json::to_string_pretty(report)?;
     fs::write(path, json)?;
     Ok(())
+}
+
+/// 按订阅 UID 备份 / 读取节点纯净度标签映射（用于误点「清除标签」后一键恢复）
+pub fn save_tag_backup(profile_uid: &str, tag_map: &std::collections::HashMap<String, String>) -> Result<()> {
+    if tag_map.is_empty() {
+        return Ok(());
+    }
+    let dir = app_data_dir()?.join("tag_backups");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{profile_uid}.json"));
+    let json = serde_json::to_string_pretty(tag_map)?;
+    fs::write(path, json)?;
+    Ok(())
+}
+
+pub fn load_tag_backup(profile_uid: &str) -> Option<std::collections::HashMap<String, String>> {
+    let dir = app_data_dir().ok()?.join("tag_backups");
+    let path = dir.join(format!("{profile_uid}.json"));
+    let text = fs::read_to_string(path).ok()?;
+    let map: std::collections::HashMap<String, String> = serde_json::from_str(&text).ok()?;
+    if map.is_empty() { None } else { Some(map) }
+}
+
+pub fn has_tag_backup(profile_uid: &str) -> bool {
+    load_tag_backup(profile_uid).is_some()
 }
 
 /// 写入精简诊断日志（自动控制体积不超过 ~512 KB）
